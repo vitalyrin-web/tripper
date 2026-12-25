@@ -1,0 +1,297 @@
+// Runs apps-script/Code.gs against mocks of the Apps Script services.
+// Usage: node tests/test-backend.mjs
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { assembleIndex } from '../tools/build-local.mjs';
+
+const src = fs.readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
+const log = (...a) => console.log(...a);
+const check = (name, ok, extra = '') => { log(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra ? '  — ' + extra : ''}`); if (!ok) process.exitCode = 1; };
+
+const io = [];
+let failWrite = false;
+let failFlush = false;
+function makeSheet(name) {
+  return {
+    name, rows: [], _parent: null,
+    getName() { return this.name; },
+    setName(newName) { this.name = newName; return this; },
+    getParent() { return this._parent; },
+    getLastRow() { return this.rows.findLastIndex((row) => row.some((v) => v !== '')) + 1; },
+    clearContents() { io.push('clear'); this.rows = []; },
+    getRange(r, c, nr, nc) {
+      const self = this;
+      return {
+        getValues() {
+          io.push(lock ? 'read' : 'unlocked read');
+          return self.rows.slice(r - 1, r - 1 + nr).map((row) => row.slice(c - 1, c - 1 + nc));
+        },
+        setValues(vals) {
+          io.push(lock ? 'write' : 'unlocked write');
+          if (failWrite) throw new Error('simulated write failure');
+          if (vals.length !== nr || vals.some((row) => row.length !== nc)) throw new Error('range size mismatch');
+          for (let i = 0; i < vals.length; i++) {
+            const row = self.rows[r - 1 + i] = self.rows[r - 1 + i] || [];
+            for (let j = 0; j < vals[i].length; j++) {
+              const v = vals[i][j];
+              // Sheets interprets a leading "=" as a formula and mangles the value.
+              if (typeof v === 'string' && v.charAt(0) === '=') throw new Error('cell would become a formula');
+              if (typeof v === 'string' && v.length > 50000) throw new Error('cell too long');
+              row[c - 1 + j] = v;
+            }
+          }
+        }
+      };
+    }
+  };
+}
+const scriptProps = {};
+let lock = null;
+const spreadsheets = [];
+// HtmlOutput as Apps Script really behaves: addMetaTag only accepts "viewport", anything else throws.
+function outputLike() {
+  return {
+    setTitle() { return this; },
+    addMetaTag(name) {
+      if (name !== 'viewport') throw new Error('Указанный метатег не поддерживается в этом контексте.');
+      return this;
+    },
+    setXFrameOptionsMode() { return this; }
+  };
+}
+const sandbox = {
+  PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => scriptProps[k] || null, setProperty: (k, v) => { scriptProps[k] = v; } }) },
+  LockService: { getScriptLock: () => ({ waitLock() { if (lock) throw new Error('already locked'); lock = this; }, releaseLock() { lock = null; } }) },
+  SpreadsheetApp: {
+    flush() {
+      io.push(lock ? 'flush' : 'unlocked flush');
+      if (failFlush) throw new Error('simulated flush failure');
+    },
+    create(name) { const ss = { id: 'ss_' + spreadsheets.length, sheets: [makeSheet('Sheet1')], _name: name }; spreadsheets.push(ss); return ss; },
+    openById(id) { return spreadsheets.find((s) => s.id === id) || null; }
+  },
+  ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/MOCK/exec' }) },
+  HtmlService: {
+    missing: false,
+    XFrameOptionsMode: { ALLOWALL: 'ALLOWALL' },
+    createTemplateFromFile(file) {
+      const source = this.createHtmlOutputFromFile(file).getContent();
+      return {
+        evaluate() {
+          const content = source.replace(/<\?!= include_\('([A-Za-z]+)'\); \?>/g,
+            (_, name) => sandbox.include_(name));
+          return Object.assign({ file, content }, outputLike());
+        }
+      };
+    },
+    createHtmlOutputFromFile(f) {
+      if (this.missing === true || this.missing === f) throw new Error('The file ' + f + ' does not exist.');
+      const content = fs.readFileSync(new URL('../apps-script/' + f + '.html', import.meta.url), 'utf8');
+      return Object.assign({ file: f, getContent: () => content }, outputLike());
+    },
+    createHtmlOutput(content) { return Object.assign({ content }, outputLike()); }
+  },
+  ContentService: { MimeType: { TEXT: 'TEXT' }, createTextOutput: (t) => ({ text: t, setMimeType() { return this; } }) },
+  JSON, Date, String, Number, Error, Math
+};
+const ssProto = {
+  getId() { return this.id; },
+  getSheetByName(n) { return this.sheets.find((s) => s.name === n) || null; },
+  insertSheet(n) { const sh = makeSheet(n); sh._parent = this; this.sheets.push(sh); return sh; },
+  getSheets() { return this.sheets; },
+  deleteSheet(sh) { this.sheets = this.sheets.filter((s) => s !== sh); },
+  getUrl() { return 'https://docs.google.com/spreadsheets/d/' + this.id; }
+};
+const origCreate = sandbox.SpreadsheetApp.create;
+sandbox.SpreadsheetApp.create = (name) => { const ss = Object.assign(origCreate(name), ssProto); ss.sheets.forEach((sh) => { sh._parent = ss; }); return ss; };
+sandbox.SpreadsheetApp.openById = (id) => { const s = spreadsheets.find((x) => x.id === id); return s ? Object.assign(s, ssProto) : null; };
+
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox, { filename: 'Code.gs' });
+
+// 1. Nothing saved yet
+let r = JSON.parse(sandbox.apiLoadState());
+check('load before first save returns empty state', r.state === null && r.meta.storage === 'not-initialized', JSON.stringify(r.meta));
+
+// 2. Small state round-trips
+const small = JSON.stringify({ version: 1, trips: [{ id: 'a', name: 'Поездка', places: [] }] });
+r = JSON.parse(sandbox.apiSaveState(small));
+check('small save writes one chunk', r.ok && r.chunks === 1, JSON.stringify(r));
+check('small state round-trips', JSON.parse(sandbox.apiLoadState()).state.trips[0].name === 'Поездка');
+
+// 3. Big state splits into chunks and reassembles byte-for-byte
+const big = JSON.stringify({ version: 1, trips: [{ id: 'b', notes: 'я'.repeat(70000) }, { id: 'c', x: 'z'.repeat(40000) }] });
+r = JSON.parse(sandbox.apiSaveState(big));
+check('big save splits into 4 chunks', r.chunks === 4, JSON.stringify(r));
+check('big state round-trips exactly', JSON.stringify(JSON.parse(sandbox.apiLoadState()).state) === big, `len=${big.length}`);
+
+// 4. A chunk starting with "=" must not be stored as a formula
+const evilHead = '{"trips":[{"k":"';
+const head = evilHead + 'a'.repeat(30000 - evilHead.length);
+const evil = head + '=SUM(A1)"}],"x":1}';
+check('test string really has "=" at the chunk boundary', evil.charAt(30000) === '=');
+io.length = 0;
+r = JSON.parse(sandbox.apiSaveState(evil));
+const sheet = spreadsheets[0].sheets.find((s) => s.name === 'State');
+const chunks = sheet.rows.slice(1, sheet.getLastRow());
+check('every chunk starts with the prefix, never "="', chunks.length === 2 && chunks.every((row) => String(row[2]).charAt(0) === '~'), chunks.map((row) => String(row[2]).slice(0, 3)).join(' | '));
+check('formula-looking chunk round-trips', JSON.stringify(JSON.parse(sandbox.apiLoadState()).state) === evil);
+check('shrinking a document writes once, flushes and reads under the lock', io.join() === 'write,flush,read' && lock === null, io.join());
+
+// 4a. A failed write must leave the previous document readable.
+failWrite = true;
+let writeError;
+try { sandbox.apiSaveState(small); } catch (e) { writeError = e; }
+failWrite = false;
+check('failed write preserves old rows and releases the lock', !!writeError && lock === null && JSON.stringify(JSON.parse(sandbox.apiLoadState()).state) === evil);
+
+// 4b. Each cell has to survive encoding independently before the rows are joined.
+const boundary = head.slice(0, -1) + '🌍' + 'a'.repeat(29997) + '🧳' + '"}]}';
+sandbox.apiSaveState(boundary);
+const parts = sheet.rows.slice(1, sheet.getLastRow()).map((row) => row[2]);
+check('no cell splits an emoji or exceeds the limit', parts.length === 3 && parts.every((v) => v.length <= 30001 && Buffer.from(v).toString() === v));
+check('emoji at consecutive boundaries round-trips', JSON.stringify(JSON.parse(sandbox.apiLoadState()).state) === boundary);
+
+// 4c. Invalid rows are not fresh projects, even if a missing chunk still leaves valid JSON.
+const goodRows = sheet.rows;
+const header = goodRows[0];
+for (const [problem, rows] of [
+  ['empty sheet', []],
+  ['wrong key', [header, ['other', 0, '~' + small, '']]],
+  ['blank chunk', [header, ['default', 0, '', '']]],
+  ['missing index', [header, ['default', '', '~' + small, '']]],
+  ['missing chunk', [header, ['default', 0, '~{"trips":[', ''], ['default', 2, '~]}', '']]],
+  ['duplicate chunk', [header, ['default', 0, '~{"trips":[', ''], ['default', 0, '~]}', '']]],
+  ['broken JSON', [header, ['default', 0, '~{', '']]],
+  ['JSON null', [header, ['default', 0, '~null', '']]],
+  ['missing trips', [header, ['default', 0, '~{}', '']]],
+  ['null trip', [header, ['default', 0, '~{"trips":[null]}', '']]]
+]) {
+  sheet.rows = rows;
+  const res = JSON.parse(sandbox.apiLoadState());
+  check(problem + ' returns a load error without writes', res.state === null && !!res.error && lock === null && sheet.rows === rows);
+}
+sheet.rows = [header, ['default', 1, '~old"}]}', ''], ['default', 0, '{"trips":[{"name":"', '']];
+check('legacy chunks without a prefix retain a literal tilde in index order', JSON.parse(sandbox.apiLoadState()).state?.trips[0].name === '~old');
+// A blank tail after the last chunk (how a longer document is erased) is not data.
+sheet.rows = [header, ['default', 0, '~' + small, ''], ['', '', '', ''], [null, null, null, null]];
+check('blank rows after the last chunk are ignored', JSON.parse(sandbox.apiLoadState()).state?.trips[0].name === 'Поездка');
+sheet.rows = [header, ['', '', '', '']];
+check('only blank rows left means there is no state', (r = JSON.parse(sandbox.apiLoadState())).state === null && !r.error);
+sheet.rows = goodRows;
+
+// 5. Invalid input is rejected before touching the sheet
+const rowsBefore = sheet.rows.length;
+let threw = false;
+try { sandbox.apiSaveState('{not json'); } catch (e) { threw = true; }
+check('invalid JSON is rejected', threw && sheet.rows.length === rowsBefore);
+threw = false;
+try { sandbox.apiSaveState(12345); } catch (e) { threw = true; }
+check('non-string argument is rejected', threw);
+threw = false;
+try { sandbox.apiSaveState('[1,2,3]'); } catch (e) { threw = true; }
+check('array instead of a state object is rejected', threw && sheet.rows.length === rowsBefore);
+for (const invalid of ['{}', '{"trips":null}', '{"trips":[null]}', '{"trips":[[]]}']) {
+  threw = false;
+  try { sandbox.apiSaveState(invalid); } catch (e) { threw = true; }
+  check('invalid state is rejected: ' + invalid, threw && sheet.rows.length === rowsBefore);
+}
+const lockReleased = lock === null;
+check('lock released after failures', lockReleased);
+
+// 6. Meta and helpers
+r = JSON.parse(sandbox.apiLoadState());
+check('meta reports sheet + service url', r.meta.storage === 'google-sheets' && r.meta.sheetUrl.includes(spreadsheets[0].id) && r.meta.serviceUrl.includes('/exec'), JSON.stringify(r.meta));
+check('getSpreadsheetUrl returns a url', String(sandbox.getSpreadsheetUrl()).startsWith('https://docs.google.com/'));
+check('default Sheet1 removed', spreadsheets[0].sheets.length === 1 && spreadsheets[0].sheets[0].name === 'State');
+let html = null;
+io.length = 0;
+try { html = sandbox.doGet({ parameter: {} }); } catch (e) { html = null; }
+check('doGet serves Index.html', !!html && html.file === 'Index', html ? '' : 'doGet threw');
+check('local build matches the evaluated template', html?.content === assembleIndex() && html.content.includes('const Packing =') && html.content.includes('boot();'));
+check('loading the interface does not read the spreadsheet', io.length === 0);
+
+// 7. doGet fails helpfully instead of with Google's generic error page
+sandbox.HtmlService.missing = true;
+let broken = null;
+try { broken = sandbox.doGet({ parameter: {} }); } catch (e) { broken = null; }
+check('missing Index.html yields an explanatory page', broken && String(broken.content).includes('<b>Index</b>') && String(broken.content).includes('does not exist'), broken && broken.content.slice(0, 80));
+sandbox.HtmlService.missing = 'Packing';
+check('missing fragment is named in the error page and diagnostics',
+  sandbox.doGet({}).content.includes('Packing') && sandbox.doGet({ parameter: { diag: '1' } }).text.includes('ОШИБКА'));
+sandbox.HtmlService.missing = false;
+
+// 8. ?diag=1 reports each thing that can break
+const diag = sandbox.doGet({ parameter: { diag: '1' } }).text;
+check('diag finds Index.html and the spreadsheet', diag.includes('Index.html: найден') && diag.includes('создана') && !diag.includes('ОШИБКА'), diag.replace(/\n/g, ' | '));
+for (const problem of ['missing sheet', 'missing spreadsheet', 'permission error']) {
+  const open = sandbox.SpreadsheetApp.openById;
+  if (problem === 'missing sheet') sheet.name = 'Renamed';
+  if (problem === 'missing spreadsheet') sandbox.SpreadsheetApp.openById = () => null;
+  if (problem === 'permission error') sandbox.SpreadsheetApp.openById = () => { throw new Error('access denied'); };
+  let errors = 0;
+  try { sandbox.apiLoadState(); } catch { errors++; }
+  try { sandbox.apiSaveState(small); } catch { errors++; }
+  check(problem + ' cannot trigger replacement or detach the original', errors === 2 && !lock && spreadsheets.length === 1 && spreadsheets[0].sheets.length === 1 && scriptProps.TRIPPER_SPREADSHEET_ID === spreadsheets[0].id);
+  sandbox.SpreadsheetApp.openById = open;
+  sheet.name = 'State';
+}
+delete scriptProps['TRIPPER_SPREADSHEET_ID']; // simulate a project that was never saved to
+const fresh = sandbox.doGet({ parameter: { diag: '1' } }).text;
+check('diag on a fresh project says the sheet is not created yet', fresh.includes('ещё не создана') && fresh.includes('данных пока нет'), fresh.replace(/\n/g, ' | '));
+check('fresh project loads an empty state', JSON.parse(sandbox.apiLoadState()).state === null);
+failFlush = true;
+try {
+  sandbox.apiSaveState(small);
+  check('SV15: failed flush rejects first save', false);
+} catch (error) {
+  check('SV15: failed flush leaves the project unbound and unlocked',
+    error.message === 'simulated flush failure' && !scriptProps.TRIPPER_SPREADSHEET_ID && !lock);
+} finally {
+  failFlush = false;
+}
+sandbox.getSpreadsheetUrl();
+const manual = JSON.parse(sandbox.apiLoadState());
+check('a new spreadsheet created manually is ready for first use', manual.state === null && !manual.error && manual.meta.storage === 'google-sheets');
+
+function documentOfLength(length) {
+  const empty = JSON.stringify({ trips: [{ notes: [{ text: '' }] }] });
+  return JSON.stringify({ trips: [{ notes: [{ text: 'а'.repeat(length - empty.length) }] }] });
+}
+
+const activeSheet = sandbox.getStateSheet_();
+for (const [length, expectedChunks] of [[29999, 1], [30000, 1], [30001, 2], [60000, 2], [60001, 3], [4194303, 140], [4194304, 140]]) {
+  const document = documentOfLength(length);
+  const result = JSON.parse(sandbox.apiSaveState(document));
+  const chunks = activeSheet.rows.slice(1, activeSheet.getLastRow());
+  const valid = chunks.every(([key, index, value, updated]) =>
+    key === 'default' && index >= 0 && value.startsWith('~') && value.length <= 30001 && updated === result.updatedAt);
+  check('SV06/SV09: ' + length + ' UTF-16 units round-trip',
+    result.ok && result.bytes === length && result.chunks === expectedChunks &&
+    chunks.length === expectedChunks && valid && chunks.every((row, i) => row[1] === i) &&
+    JSON.stringify(JSON.parse(sandbox.apiLoadState()).state) === document);
+}
+const previous = sandbox.apiLoadState();
+io.length = 0;
+try {
+  sandbox.apiSaveState(documentOfLength(4194305));
+  check('SV09: oversize document rejected', false);
+} catch (error) {
+  check('SV09: oversize document rejected without a write',
+    error.message.includes('Слишком большой') && !io.includes('write') && sandbox.apiLoadState() === previous);
+}
+const getLock = sandbox.LockService.getScriptLock;
+let waitMs;
+sandbox.LockService.getScriptLock = () => ({
+  waitLock(timeout) { waitMs = timeout; throw new Error('lock timeout'); },
+  releaseLock() { throw new Error('lock not acquired'); }
+});
+io.length = 0;
+try {
+  sandbox.apiSaveState(small);
+  check('SV16: lock timeout rejects the write', false);
+} catch (error) {
+  check('SV16: no writes on lock timeout', waitMs === 20000 && error.message === 'lock timeout' && !io.length);
+} finally {
+  sandbox.LockService.getScriptLock = getLock;
+}

@@ -1,0 +1,195 @@
+<script>
+'use strict';
+const MapView = (function () {
+  let mapObj = null, mapLayers = null, mapMarkers = {}, mapData = null;
+  function destroyMap() {
+    mapData = null;
+    if (mapObj) { mapObj.remove(); mapObj = null; mapLayers = null; mapMarkers = {}; }
+  }
+  /* ---------- Карта ---------- */
+  // Загружаем оба ресурса один раз, даже если пользователь быстро переключает вкладки.
+  let leafletReady = null;
+  function loadLeaflet() {
+    if (leafletReady) return leafletReady;
+    const base = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.';
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = base + 'css';
+    const script = document.createElement('script');
+    script.src = base + 'js';
+    function load(element) {
+      return new Promise(function (resolve, reject) {
+        element.onload = resolve;
+        element.onerror = reject;
+        document.head.appendChild(element);
+      });
+    }
+    leafletReady = Promise.all([load(css), load(script)]).then(function () {
+      if (!window.L) throw new Error('Leaflet');
+    }).catch(function (error) {
+      css.remove();
+      script.remove();
+      leafletReady = null;
+      throw error;
+    });
+    return leafletReady;
+  }
+  function renderMap(t) {
+    mapData = Itinerary.data(t);
+    const days = mapData.days;
+    if (ui.mapDay !== 'all' && !days[ui.mapDay]) ui.mapDay = 'all';
+    return '<div class="map-wrap ' + (ui.mapAdd ? 'add-mode' : '') + '" id="map-wrap"><div id="map"></div>' +
+      '<div class="map-search">' + Search.box('map-search', 'Найти место и добавить на карту') + '</div>' +
+      '<div class="map-tools"><button class="btn sm ' + (ui.mapAdd ? '' : 'secondary') + '" data-action="toggle-add-mode">' + icon('plus', 14) + ' ' + (ui.mapAdd ? 'Режим добавления: вкл' : 'Добавить по клику') + '</button>' +
+      '<button class="btn secondary sm icon" data-action="fit-map" title="Показать все места" aria-label="Показать все места">' + icon('navigation', 14) + '</button></div>' +
+      '<div class="map-panel"><div class="panel-head"><strong>Места</strong><select class="input sm" id="map-day-filter" data-change="map-day-filter"><option value="all"' + (ui.mapDay === 'all' ? ' selected' : '') + '>Все дни</option>' + days.map(function (iso, i) { return '<option value="' + i + '"' + (ui.mapDay === String(i) ? ' selected' : '') + '>День ' + (i + 1) + '</option>'; }).join('') + '</select></div><div class="panel-list" id="map-list">' + mapListHtml() + '</div></div></div>';
+  }
+  function mapListHtml() {
+    const { groups, days, ideas } = mapData;
+    const f = ui.mapDay;
+    let html = '';
+    const addGroup = function (title, items, color) {
+      if (!items.length) return;
+      html += '<div class="pl-group"><div class="pl-title">' + esc(title) + '</div>' + items.map(function (p, i) {
+        return '<button class="pl-item" data-action="focus-place" data-id="' + p.id + '"' + (hasCoordinates(p) ? '' : ' disabled') + '><span class="pl-num" style="background:' + color + '">' + (i + 1) + '</span><span class="pl-name">' + esc(p.name) + '</span>' + (hasCoordinates(p) ? '' : icon('alert', 12)) + '</button>';
+      }).join('') + '</div>';
+    };
+    if (f === 'all') addGroup('Идеи', ideas, '#adb5bd');
+    days.forEach(function (iso, i) { if (f === 'all' || f === String(i)) addGroup('День ' + (i + 1) + ' · ' + weekday(iso), groups[i], dayColor(i)); });
+    return html || '<div class="empty-sm">Нет мест. Найдите место в поиске сверху или добавьте в разделе «Маршрут».</div>';
+  }
+  function pinIcon(color, n, cls) {
+    return L.divIcon({ className: 'pin-wrap', html: '<div class="pin ' + (cls || '') + '" style="background:' + color + '"><span>' + n + '</span></div>', iconSize: [30, 30], iconAnchor: [15, 30], popupAnchor: [0, -28] });
+  }
+  function popupHtml(p) {
+    return '<div class="popup"><b>' + esc(p.name) + '</b> ' + Itinerary.link(p) + (p.address ? '<div class="muted small">' + esc(p.address) + '</div>' : '') + '<div class="popup-acts"><button class="btn sm secondary" data-action="edit-place" data-id="' + p.id + '">Изменить</button></div></div>';
+  }
+  function bookingPopupHtml(b) {
+    return '<div class="popup"><b>' + esc(b.title) + '</b>' + (b.start ? '<div class="muted small">' + fmtDateTime(b.start) + '</div>' : '') + '<div class="popup-acts"><button class="btn sm secondary" data-action="edit-booking" data-id="' + b.id + '">Изменить</button></div></div>';
+  }
+  function renderMapMarkers() {
+    if (!mapObj || !mapLayers) return;
+    const t = currentTrip();
+    if (!t) return;
+    mapLayers.clearLayers();
+    mapMarkers = Object.create(null);
+    const { groups, days, ideas } = mapData;
+    const f = ui.mapDay;
+    const drawGroup = function (items, color) {
+      const line = [];
+      items.forEach(function (p, i) {
+        if (!hasCoordinates(p)) return;
+        line.push([p.lat, p.lng]);
+        const m = L.marker([p.lat, p.lng], { icon: pinIcon(color, i + 1, p.category === 'hotel' ? 'hotel' : '') });
+        m.bindPopup(popupHtml(p));
+        m.addTo(mapLayers);
+        mapMarkers[p.id] = m;
+      });
+      if (line.length > 1) L.polyline(line, { color: color, weight: f === 'all' ? 3 : 4, opacity: f === 'all' ? .5 : .8 }).addTo(mapLayers);
+    };
+    if (f === 'all') drawGroup(ideas, '#adb5bd');
+    days.forEach(function (iso, i) { if (f === 'all' || f === String(i)) drawGroup(groups[i], dayColor(i)); });
+    (t.bookings || []).forEach(function (b) {
+      if (!hasCoordinates(b)) return;
+      const ty = Bookings.types[b.type] || Bookings.types.other;
+      const m = L.marker([b.lat, b.lng], { icon: pinIcon(ty.color, '★', 'sq') });
+      m.bindPopup(bookingPopupHtml(b));
+      m.addTo(mapLayers);
+      mapMarkers['b_' + b.id] = m;
+    });
+  }
+  function fitMap(animate, points) {
+    const t = currentTrip();
+    if (!mapObj || !t) return;
+    const pts = points || t.places.filter(hasCoordinates);
+    if (!pts.length) { if (t.center) mapObj.setView([t.center.lat, t.center.lng], 11); return; }
+    if (pts.length === 1) { mapObj.setView([pts[0].lat, pts[0].lng], 14); return; }
+    mapObj.fitBounds(L.latLngBounds(pts.map(function (p) { return [p.lat, p.lng]; })), { padding: [56, 56], maxZoom: 15, animate: !!animate });
+  }
+  async function initMap(t) {
+    const container = $('#map');
+    container.innerHTML = '<div class="map-fallback" role="status">Загружаем карту…</div>';
+    try {
+      await loadLeaflet();
+    } catch (error) {
+      if (container.isConnected) {
+        container.innerHTML = '<div class="map-fallback"><div>Не удалось загрузить карту.<br><button class="btn sm" data-action="retry-map">Повторить</button></div></div>';
+      }
+      return;
+    }
+    // Пока шла загрузка, пользователь мог перейти в другую поездку или раздел.
+    if (!container.isConnected) return;
+    container.textContent = '';
+    mapObj = L.map(container, { zoomControl: false });
+    L.control.zoom({ position: 'bottomright' }).addTo(mapObj);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(mapObj);
+    mapLayers = L.layerGroup().addTo(mapObj);
+    const pts = t.places.filter(hasCoordinates);
+    if (t.center) mapObj.setView([t.center.lat, t.center.lng], pts.length ? 11 : 3);
+    else if (pts.length) mapObj.setView([pts[0].lat, pts[0].lng], 12);
+    else mapObj.setView([20, 0], 2);
+    if (pts.length > 1) fitMap(false, pts);
+    renderMapMarkers();
+    setTimeout(function () { if (mapObj) mapObj.invalidateSize(); }, 80);
+    const map = mapObj;
+    if (!t.center && t.destination && !pts.length && !ui.focusBooking) {
+      Search.geocode(t.destination).then(function (r) {
+        if (!r[0] || mapObj !== map) return;
+        t.center = { lat: r[0].lat, lng: r[0].lng };
+        mapObj.setView([r[0].lat, r[0].lng], 11);
+        scheduleSave();
+      });
+    }
+    let lastClick;
+    mapObj.on('click', function (e) {
+      if (!ui.mapAdd) return;
+      lastClick = e;
+      toast('Определяем адрес…');
+      Search.reverse(e.latlng.lat, e.latlng.lng).then(function (r) {
+        if (mapObj !== map || lastClick !== e || !ui.mapAdd || $('.modal')) return;
+        const day = (ui.mapDay !== 'all') ? Number(ui.mapDay) : null;
+        Itinerary.openPlace(day, null, r || { lat: e.latlng.lat, lng: e.latlng.lng });
+      });
+    });
+    Search.wire('map-search', t.destination, function (r) {
+      const day = (ui.mapDay !== 'all') ? Number(ui.mapDay) : null;
+      Itinerary.openPlace(day, null, r);
+    });
+    const focusId = ui.focus, focusBooking = ui.focusBooking;
+    ui.focus = null; ui.focusBooking = null;
+    if (focusId) {
+      const p = t.places.find(function (x) { return x.id === focusId; });
+      if (p && p.lat != null && mapMarkers[p.id]) { mapObj.flyTo([p.lat, p.lng], 15); setTimeout(function () { if (mapMarkers[p.id]) mapMarkers[p.id].openPopup(); }, 700); }
+    }
+    if (focusBooking) {
+      const b = (t.bookings || []).find(function (x) { return x.id === focusBooking; });
+      if (b && b.lat != null && mapMarkers['b_' + b.id]) { mapObj.flyTo([b.lat, b.lng], 15); setTimeout(function () { if (mapMarkers['b_' + b.id]) mapMarkers['b_' + b.id].openPopup(); }, 700); }
+    }
+  }
+
+  const actions = {
+    'retry-map': function () { initMap(currentTrip()); },
+    'show-on-map': function (el) { ui.mapDay = 'all'; ui.focus = el.dataset.id; go('/trip/' + route.tripId + '/map'); },
+    'show-booking-on-map': function (el) { ui.focusBooking = el.dataset.id; go('/trip/' + route.tripId + '/map'); },
+    'focus-place': function (el) {
+      const p = Itinerary.find(el.dataset.id); if (!p || !mapObj) return;
+      if (!hasCoordinates(p)) { toast('У места нет координат. Выберите его в поиске на карте.'); return; }
+      if (!mapMarkers[p.id]) {
+        ui.mapDay = p.day == null ? 'all' : String(p.day);
+        renderMapMarkers();
+        const sel = $('#map-day-filter'); if (sel) sel.value = ui.mapDay;
+        const list = $('#map-list'); if (list) list.innerHTML = mapListHtml();
+      }
+      mapObj.flyTo([p.lat, p.lng], 15);
+      setTimeout(function () { if (mapMarkers[p.id]) mapMarkers[p.id].openPopup(); }, 700);
+    },
+    'toggle-add-mode': function () { ui.mapAdd = !ui.mapAdd; const w = $('#map-wrap'); if (w) w.classList.toggle('add-mode', ui.mapAdd); const b = $('[data-action="toggle-add-mode"]'); if (b) { b.className = 'btn sm ' + (ui.mapAdd ? '' : 'secondary'); b.innerHTML = icon('plus', 14) + ' ' + (ui.mapAdd ? 'Режим добавления: вкл' : 'Добавить по клику'); } if (ui.mapAdd) toast('Кликните по карте, чтобы добавить место'); },
+    'fit-map': function () { fitMap(true); }
+  };
+  function filterDay(el) {
+      ui.mapDay = el.value; renderMapMarkers();
+      const list = $('#map-list'); if (list) list.innerHTML = mapListHtml();
+  }
+  return { render: renderMap, mount: initMap, destroy: destroyMap, filter: filterDay, actions };
+})();
+</script>

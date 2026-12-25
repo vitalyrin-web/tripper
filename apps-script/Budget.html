@@ -1,0 +1,98 @@
+<script>
+'use strict';
+const Budget = (function () {
+  const EXP_CATS = {
+    flight: { label: 'Перелёты', icon: 'plane', color: '#3f52e3' },
+    stay: { label: 'Жильё', icon: 'bed', color: '#e23e57' },
+    food: { label: 'Еда', icon: 'utensils', color: '#ec9b3b' },
+    transport: { label: 'Транспорт', icon: 'car', color: '#17a2b8' },
+    activities: { label: 'Развлечения', icon: 'sparkles', color: '#5a378c' },
+    shopping: { label: 'Покупки', icon: 'bag', color: '#17b978' },
+    other: { label: 'Другое', icon: 'pin', color: '#6c757d' }
+  };
+  function sumExpenses(t) {
+    const byCat = {}, byCur = {};
+    (t.expenses || []).forEach(function (e) {
+      const a = Number(e.amount) || 0;
+      const c = e.category || 'other';
+      const cur = e.currency || t.currency;
+      if (cur === t.currency) byCat[c] = (byCat[c] || 0) + a;
+      byCur[cur] = (byCur[cur] || 0) + a;
+    });
+    return { byCat: byCat, byCur: byCur };
+  }
+  /* ---------- Бюджет ---------- */
+  function renderBudget(t) {
+    const s = sumExpenses(t);
+    const total = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
+    const tickets = {};
+    t.places.forEach(function (p) {
+      const code = p.currency || t.currency;
+      if (p.cost) tickets[code] = (tickets[code] || 0) + Number(p.cost);
+    });
+    const placesCost = Object.keys(tickets).map(function (code) { return fmtMoney(tickets[code], code); }).join(', ');
+    const pct = t.budget ? Math.round(total / t.budget * 100) : 0;
+    const balance = Math.round((t.budget - total) * 100) / 100;
+    const barColor = balance < 0 ? 'var(--danger)' : pct > 80 ? 'var(--warning)' : 'var(--success)';
+    const exps = (t.expenses || []).slice().sort(function (a, b) { return String(b.date || '').localeCompare(String(a.date || '')); });
+    const other = Object.keys(s.byCur).filter(function (c) { return c !== t.currency; }).map(function (c) { return fmtMoney(s.byCur[c], c); }).join(', ');
+    return '<div class="section-head"><h2>Бюджет</h2><button class="btn" data-action="add-expense">' + icon('plus', 18) + ' Добавить расход</button></div>' +
+      '<div class="budget-grid"><div class="card pad"><div class="muted small">Потрачено всего</div><div class="big">' + fmtMoney(total, t.currency) + '</div>' +
+      (t.budget ? '<div class="progress lg"><div style="width:' + Math.min(100, pct) + '%;background:' + barColor + '"></div></div><div class="muted small">' + pct + '% от бюджета ' + fmtMoney(t.budget, t.currency) + (balance < 0 ? ' · перерасход ' : ' · остаток ') + fmtMoney(Math.abs(balance), t.currency) + '</div>' : '<div class="muted small">Плановый бюджет не задан — <a href="#" data-action="edit-trip">задать</a></div>') +
+      (other ? '<div class="muted small" style="margin-top:8px">Также в других валютах: ' + other + '</div>' : '') +
+      (placesCost ? '<div class="muted small" style="margin-top:8px">Входные билеты из маршрута: ' + placesCost + '</div>' : '') + '</div>' +
+      '<div class="card pad"><div class="muted small" style="font-weight:900;text-transform:uppercase;letter-spacing:.5px;margin-bottom:6px">По категориям</div>' +
+      Object.keys(EXP_CATS).map(function (k) {
+        const v = s.byCat[k] || 0, p = total ? v / total * 100 : 0, c = EXP_CATS[k];
+        return '<div class="cat-row"><span class="cat-ico" style="color:' + c.color + ';background:' + rgba(c.color, .12) + '">' + icon(c.icon, 14) + '</span><span class="cat-label">' + c.label + '</span><span class="bar"><span style="width:' + p + '%;background:' + c.color + '"></span></span><span class="cat-val">' + fmtMoney(v, t.currency) + '</span></div>';
+      }).join('') + '</div></div>' +
+      '<div class="card list">' + (exps.length ? exps.map(expenseRow).join('') : '<div class="empty">Расходов пока нет. Добавьте первый — и увидите, куда уходит бюджет.</div>') + '</div>';
+  }
+  function expenseRow(e) {
+    const c = EXP_CATS[e.category] || EXP_CATS.other;
+    return '<div class="row-item"><span class="cat-ico" style="color:' + c.color + ';background:' + rgba(c.color, .12) + '">' + icon(c.icon, 16) + '</span>' +
+      '<div class="main"><div class="name">' + esc(e.name) + '</div><div class="sub">' + (e.date ? fmtDate(e.date, true) : 'без даты') + (e.paidBy ? ' · оплатил(а): ' + esc(e.paidBy) : '') + (e.split > 1 ? ' · на ' + e.split + ' ' + plural(e.split, 'человека', 'человека', 'человек') : '') + (e.note ? ' · ' + esc(e.note) : '') + '</div></div>' +
+      '<div class="amount">' + fmtMoney(e.amount, e.currency) + '</div>' +
+      '<div class="acts"><button class="btn ghost sm icon" data-action="edit-expense" data-id="' + e.id + '" aria-label="Изменить">' + icon('edit', 14) + '</button><button class="btn ghost sm icon danger" data-action="delete-expense" data-id="' + e.id + '" aria-label="Удалить">' + icon('trash', 14) + '</button></div></div>';
+  }
+  function openExpenseModal(existing) {
+    const t = currentTrip();
+    if (!t) return;
+    const e = existing || { id: uid(), name: '', category: 'other', amount: '', currency: t.currency, date: t.start || toISO(new Date()), paidBy: '', split: 1, note: '' };
+    openModal(existing ? 'Редактировать расход' : 'Добавить расход',
+      '<form data-form="expense" data-id="' + e.id + '" data-new="' + (existing ? '0' : '1') + '">' +
+      '<div class="field"><label>Что оплачено *</label><input class="input" name="name" required value="' + esc(e.name) + '" placeholder="Например: Отель, 3 ночи"></div>' +
+      '<div class="row"><div class="field"><label>Категория</label><select class="input" name="category">' + Object.keys(EXP_CATS).map(function (k) { return '<option value="' + k + '"' + (e.category === k ? ' selected' : '') + '>' + EXP_CATS[k].label + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>Сумма *</label><input class="input" name="amount" type="number" min="0" step="0.01" required value="' + esc(e.amount) + '"></div></div>' +
+      '<div class="row"><div class="field"><label>Дата</label><input class="input" name="date" type="date" value="' + esc(e.date || '') + '"></div><div class="field"><label>Кто оплатил</label><input class="input" name="paidBy" value="' + esc(e.paidBy || '') + '" placeholder="Я"></div></div>' +
+      '<div class="row"><div class="field"><label>Разделить на (человек)</label><input class="input" name="split" type="number" min="1" step="1" value="' + (e.split || 1) + '"></div><div class="field"><label>Валюта</label><select class="input" name="currency">' + currencyOptions(e.currency).join('') + '</select></div></div>' +
+      '<div class="field"><label>Комментарий</label><input class="input" name="note" value="' + esc(e.note || '') + '"></div>' +
+      '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (existing ? 'Сохранить' : 'Добавить') + '</button></div></form>');
+  }
+  function submitExpense(form) {
+    const t = currentTrip();
+    if (!t) return;
+    const fd = new FormData(form);
+    const amount = Number(fd.get('amount'));
+    if (!(amount > 0)) { toast('Укажите сумму больше нуля'); return; }
+    const data = { name: String(fd.get('name') || '').trim(), category: fd.get('category') || 'other', amount: amount, currency: fd.get('currency') || t.currency, date: fd.get('date') || '', paidBy: String(fd.get('paidBy') || '').trim(), split: Math.max(1, Number(fd.get('split')) || 1), note: String(fd.get('note') || '').trim() };
+    if (!data.name) { toast('Укажите, что оплачено'); return; }
+    let e = t.expenses.find(function (x) { return x.id === form.dataset.id; });
+    if (!e) { e = Object.assign({ id: uid() }, data); t.expenses.push(e); } else { Object.assign(e, data); }
+    scheduleSave(); closeModal(); render();
+    toast('Расход сохранён');
+  }
+
+  const actions = {
+    'add-expense': function () { openExpenseModal(null); },
+    'edit-expense': function (el) { const t = currentTrip(); const e = t && t.expenses.find(function (x) { return x.id === el.dataset.id; }); if (e) openExpenseModal(e); },
+    'delete-expense': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const e = t.expenses.find(function (x) { return x.id === el.dataset.id; }); if (!e) return;
+      deleteWithConfirm('Удалить расход «' + e.name + '»?', function () { t.expenses = t.expenses.filter(function (x) { return x.id !== e.id; }); scheduleSave(); render(); });
+    }
+  };
+
+  return { render: renderBudget, submit: submitExpense, categories: EXP_CATS, totals: sumExpenses, actions };
+})();
+</script>

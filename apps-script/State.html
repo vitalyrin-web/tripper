@@ -1,0 +1,182 @@
+<script>
+'use strict';
+/* ---------- Состояние и хранилище ---------- */
+let state = { version: 1, trips: [] };
+let meta = {};
+const route = { view: 'home', tripId: null, tab: 'itinerary' };
+const ui = { mapDay: 'all', mapAdd: false, focus: null, focusBooking: null };
+let saveTimer = null, saving = false, dirty = false, retryDelay = 0, saveFailed = false;
+let saveState = 'ok', saveText = 'Сохранено';
+const GAS = typeof google !== 'undefined' && google.script && google.script.run;
+const CORRUPT_STATE = 'Сохранённые данные повреждены и не могут быть прочитаны.';
+const Store = {
+  load: async function () {
+    if (GAS) {
+      const response = await new Promise(function (resolve, reject) {
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiLoadState();
+      });
+      let data;
+      try { data = JSON.parse(response); } catch (e) { throw new Error('Сервер вернул нечитаемый ответ. Проверьте, что в проекте актуальный Code.gs.'); }
+      return data;
+    }
+    const raw = localStorage.getItem('tripper.v1');
+    if (raw === null) return { state: null };
+    try {
+      const data = JSON.parse(raw);
+      if (data !== null) return { state: data };
+    } catch (e) { /* Ни битый JSON, ни сохранённый null не означают первый запуск. */ }
+    return { error: CORRUPT_STATE };
+  },
+  save: async function (json) {
+    if (GAS) {
+      const response = await new Promise(function (resolve, reject) {
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiSaveState(json);
+      });
+      if (!JSON.parse(response).ok) throw new Error('Сервер не подтвердил запись');
+      return;
+    }
+    localStorage.setItem('tripper.v1', json);
+  }
+};
+
+function setSaveStatus(kind, text) {
+  saveState = kind; saveText = text;
+  const el = $('#save-status');
+  if (!el) return;
+  el.className = 'save-status ' + kind;
+  el.querySelector('.dot').nextSibling.textContent = text;
+}
+function scheduleSave() {
+  dirty = true;
+  clearTimeout(saveTimer);
+  setSaveStatus('saving', 'Сохранение…');
+  saveTimer = setTimeout(saveNow, 700);
+}
+async function saveNow() {
+  if (saving || !dirty) return;
+  clearTimeout(saveTimer);
+  saving = true; dirty = false;
+  try {
+    await Store.save(JSON.stringify(state));
+    retryDelay = 0;
+    saveFailed = false;
+    if (!dirty) setSaveStatus('ok', 'Сохранено');
+  } catch (e) {
+    // Не долбим бэкенд: каждая неудача удваивает паузу до минуты (квоты Apps Script не резиновые).
+    dirty = true;
+    retryDelay = retryDelay ? Math.min(retryDelay * 2, 60000) : 2000;
+    setSaveStatus('error', 'Ошибка сохранения · повтор через ' + Math.round(retryDelay / 1000) + ' с');
+    if (!saveFailed) toast('Не удалось сохранить. ' + (GAS ? 'Проверьте связь.' : 'Проверьте доступ к хранилищу и свободное место.') + ' Не закрывайте вкладку до сохранения.');
+    saveFailed = true;
+  } finally {
+    saving = false;
+    clearTimeout(saveTimer);
+    if (dirty) saveTimer = setTimeout(saveNow, retryDelay || 300);
+  }
+}
+
+document.addEventListener('visibilitychange', function () { if (document.hidden) saveNow(); });
+window.addEventListener('pagehide', saveNow);
+window.addEventListener('beforeunload', function (e) {
+  if (dirty) saveNow();
+  if ((GAS && saving) || saveFailed) { e.preventDefault(); e.returnValue = true; }
+});
+
+function normalizeList(list) {
+  if (!Array.isArray(list)) throw new Error(CORRUPT_STATE);
+  const ids = new Set();
+  list.forEach(function (item) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(CORRUPT_STATE);
+    if (typeof item.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(item.id) || item.id in Object.prototype || ids.has(item.id)) item.id = uid();
+    ids.add(item.id);
+  });
+}
+function currencyCode(value, fallback) {
+  return typeof value === 'string' && /^[A-Z]{3}$/.test(value) ? value : fallback;
+}
+function oneOf(value, table, fallback) { return Object.hasOwn(table, value) ? value : fallback; }
+// Число из чужого файла: всё, что не конечное число (в том числе Infinity у суммы 1e400), — «не задано».
+function finiteNumber(value) {
+  if (value == null || value === '') return null;
+  return Number.isFinite(Number(value)) ? Number(value) : null;
+}
+// Текстовое поле из чужого файла: строка остаётся, число записывается числом, всё остальное (объект, массив, true) — пусто.
+function asText(value) { return typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value) ? String(value) : ''; }
+function asDate(value) { return parseISO(value) ? String(value) : ''; }
+function asTextFields(item, keys) { keys.forEach(function (k) { item[k] = asText(item[k]); }); }
+function normalizeCoordinates(item) {
+  if (item.lat == null || item.lng == null || item.lat === '' || item.lng === '' ||
+      !(Math.abs(item.lat) <= 90 && Math.abs(item.lng) <= 180)) {
+    item.lat = item.lng = null;
+  } else {
+    item.lat = Number(item.lat);
+    item.lng = Number(item.lng);
+  }
+}
+// Приводит чужой файл (импорт, старые данные) к тому же виду, в каком его пишет само приложение:
+// id, перечисления, числа, даты и ссылки. Значения, которые вставляются в разметку без esc(), проверяются здесь.
+function normalize(s) {
+  if (!s) throw new Error(CORRUPT_STATE);
+  normalizeList(s.trips);
+  s.version = 1;
+  s.trips.forEach(function (t) {
+    ['places', 'expenses', 'checklists', 'bookings', 'notes'].forEach(function (k) {
+      if (t[k] == null) t[k] = [];
+      normalizeList(t[k]);
+    });
+    asTextFields(t, ['name', 'destination']);
+    t.name = t.name.trim() || 'Без названия';
+    t.currency = currencyCode(t.currency, 'RUB');
+    if (typeof t.color !== 'string' || !/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(t.color)) t.color = TRIP_COLORS[0];
+    if (typeof t.emoji !== 'string' || !t.emoji) t.emoji = '🧳';
+    // Длинная строка в поле эмодзи (чужой файл) растянула бы обложку поездки; составному эмодзи хватает 32 кодовых единиц.
+    if (t.emoji.length > 32) t.emoji = '🧳';
+    t.budget = finiteNumber(t.budget);
+    t.start = asDate(t.start);
+    t.end = asDate(t.end);
+    if (!t.center || typeof t.center !== 'object') t.center = null;
+    if (t.center) {
+      normalizeCoordinates(t.center);
+      if (t.center.lat == null) t.center = null;
+    }
+    const days = dayCount(t);
+    t.places.forEach(function (p) {
+      asTextFields(p, ['name', 'address', 'notes', 'time']);
+      p.category = oneOf(p.category, Itinerary.categories, 'other');
+      p.order = finiteNumber(p.order) || 0;
+      if (!Number.isInteger(p.day) || p.day < 0 || p.day >= days) p.day = null;
+    });
+    t.places.concat(t.bookings).forEach(function (item) {
+      normalizeCoordinates(item);
+      item.url = safeUrl(item.url);
+      item.currency = currencyCode(item.currency, t.currency);
+      item.cost = finiteNumber(item.cost);
+    });
+    t.bookings.forEach(function (b) {
+      asTextFields(b, ['title', 'address', 'confirmation', 'notes']);
+      b.type = oneOf(b.type, Bookings.types, 'other');
+      b.start = asDate(b.start);
+      b.end = asDate(b.end);
+    });
+    t.expenses.forEach(function (e) {
+      asTextFields(e, ['name', 'note', 'paidBy']);
+      e.date = asDate(e.date);
+      e.amount = finiteNumber(e.amount) || 0;
+      e.currency = currencyCode(e.currency, t.currency);
+      e.split = Number.isInteger(e.split) && e.split > 0 ? e.split : 1;
+      e.category = oneOf(e.category, Budget.categories, 'other');
+    });
+    t.checklists.forEach(Packing.normalize);
+    t.notes.forEach(function (n) { asTextFields(n, ['title', 'text']); });
+  });
+  return s;
+}
+function currentTrip() { return state.trips.find(function (t) { return t.id === route.tripId; }) || null; }
+const MAX_DAYS = 3660;
+function dayCount(trip) {
+  const start = parseISO(trip.start), end = parseISO(trip.end || trip.start);
+  if (!start) return 0;
+  return end && end >= start ? Math.floor((end - start) / 86400000) + 1 : 1;
+}
+function dayLabel(n) { return n ? n + ' ' + plural(n, 'день', 'дня', 'дней') : 'Без дат'; }
+</script>

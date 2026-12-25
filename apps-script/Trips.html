@@ -1,0 +1,113 @@
+<script>
+'use strict';
+const Trips = (function () {
+  /* ---------- Главная ---------- */
+  // Предстоящие поездки — от ближайшей к дальней, за ними прошедшие — от недавних к давним, в конце без дат.
+  function compareTrips(a, b) {
+    const today = toISO(new Date());
+    const gone = function (t) { return !!t.start && String(t.end || t.start) < today; };
+    if (!a.start || !b.start) return a.start ? -1 : b.start ? 1 : 0;
+    const ga = gone(a), gb = gone(b);
+    if (ga !== gb) return ga ? 1 : -1;
+    return ga ? String(b.start).localeCompare(String(a.start)) : String(a.start).localeCompare(String(b.start));
+  }
+  function renderHome() {
+    const trips = state.trips.slice().sort(compareTrips);
+    return '<div class="container"><div class="hero"><div><h1>Путешествия</h1><p>' +
+      (trips.length ? trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' в плане' : 'Маршруты, карта, бюджет и сборы — в одном месте') +
+      '</p></div><button class="btn" data-action="new-trip">' + icon('plus', 18) + ' Новое путешествие</button></div>' +
+      (trips.length ? '<div class="trips">' + trips.map(tripCard).join('') + '</div>' :
+        '<div class="card empty"><div style="font-size:40px">🧭</div><p>Пока пусто. Создайте первую поездку — добавляйте места по дням, отмечайте их на карте и следите за бюджетом.</p></div>') +
+      '</div>';
+  }
+  function tripCard(t) {
+    const days = dayCount(t), places = (t.places || []).length, s = Budget.totals(t), packed = Packing.progress(t);
+    const spent = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
+    return '<div class="trip-card" data-action="open-trip" data-id="' + t.id + '">' +
+      '<div class="cover" data-color="' + esc(t.color) + '" style="background:' + gradient(t.color) + '"><span class="cover-emoji">' + esc(t.emoji) + '</span><span class="days-badge">' + dayLabel(days) + '</span></div>' +
+      '<div class="body"><h3>' + esc(t.name) + '</h3><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Направление не указано') + '</div>' +
+      '<div class="trip-meta"><span>' + icon('calendar', 14) + ' ' + fmtRange(t.start, t.end) + '</span><span>' + icon('map', 14) + ' ' + places + ' ' + plural(places, 'место', 'места', 'мест') + '</span><span>' + icon('wallet', 14) + ' ' + fmtMoney(spent, t.currency) + '</span>' +
+      (packed.total ? '<span>' + icon('check', 14) + ' ' + Packing.percent(packed) + '</span>' : '') + '</div></div></div>';
+  }
+  function tripHero(t, compact) {
+    const days = dayCount(t), places = (t.places || []).length, s = Budget.totals(t), packed = Packing.progress(t);
+    const spent = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
+    return '<div class="trip-hero' + (compact ? ' compact' : '') + '"><div class="cover" data-color="' + esc(t.color) + '" style="background:' + gradient(t.color) + '"><span class="cover-emoji">' + esc(t.emoji) + '</span></div><div class="info">' +
+      '<div><h1>' + esc(t.name) + '</h1><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Без города') + ' · ' + fmtRange(t.start, t.end) + '</div></div>' +
+      '<div class="stats"><span class="stat">' + icon('calendar', 14) + ' ' + dayLabel(days) + (days > MAX_DAYS ? ' · В маршруте показаны первые ' + MAX_DAYS + ' дней' : '') + '</span><span class="stat">' + icon('map', 14) + ' ' + places + ' ' + plural(places, 'место', 'места', 'мест') + '</span><span class="stat">' + icon('wallet', 14) + ' ' + fmtMoney(spent, t.currency) + '</span>' +
+      (packed.total ? Packing.stat(packed) : '') + '</div>' +
+      '<div class="hero-acts"><button class="btn secondary sm" data-action="edit-trip">' + icon('settings', 14) + ' <span class="hide-sm">Настройки</span></button><button class="btn secondary sm icon" data-action="delete-trip" aria-label="Удалить поездку">' + icon('trash', 14) + '</button></div>' +
+      '</div></div>';
+  }
+
+  /* ---------- Модальное окно поездки ---------- */
+  function openTripModal(trip) {
+    const isNew = !trip;
+    const t = trip || { id: uid(), name: '', destination: '', start: toISO(new Date()), end: '', currency: 'RUB', emoji: '🧳', color: TRIP_COLORS[0], budget: null };
+    openModal(isNew ? 'Новое путешествие' : 'Настройки поездки',
+      '<form data-form="trip" data-id="' + t.id + '" data-new="' + (isNew ? '1' : '0') + '">' +
+      '<div class="field"><label>Название *</label><input class="input" name="name" required value="' + esc(t.name) + '" placeholder="Например: Япония, весна"></div>' +
+      '<div class="row"><div class="field"><label>Город / страна</label><input class="input" name="destination" value="' + esc(t.destination) + '" placeholder="Токио"></div><div class="field"><label>Валюта</label><select class="input" name="currency">' + currencyOptions(t.currency).join('') + '</select></div></div>' +
+      '<div class="row"><div class="field"><label>Начало *</label><input class="input" name="start" type="date" required value="' + esc(t.start || '') + '"></div><div class="field"><label>Конец</label><input class="input" name="end" type="date" value="' + esc(t.end || '') + '"></div></div>' +
+      '<div class="field"><label>Плановый бюджет (необязательно)</label><input class="input" name="budget" type="number" min="0" step="0.01" value="' + esc(t.budget) + '" placeholder="0"></div>' +
+      '<div class="row"><div class="field"><label>Цвет обложки</label><div class="swatches">' + TRIP_COLORS.map(function (c) { return '<button type="button" class="swatch ' + (t.color === c ? 'sel' : '') + '" data-action="pick-color" data-color="' + c + '" style="background:' + c + '" aria-label="Цвет"></button>'; }).join('') + '</div></div>' +
+      '<div class="field"><label>Эмодзи</label><div class="emojis">' + EMOJIS.map(function (e) { return '<button type="button" class="emoji ' + (t.emoji === e ? 'sel' : '') + '" data-action="pick-emoji" data-emoji="' + e + '">' + e + '</button>'; }).join('') + '</div></div></div>' +
+      '<input type="hidden" name="color" value="' + esc(t.color) + '"><input type="hidden" name="emoji" value="' + esc(t.emoji) + '">' +
+      '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (isNew ? 'Создать' : 'Сохранить') + '</button></div></form>');
+  }
+  function submitTrip(form) {
+    const fd = new FormData(form);
+    const name = String(fd.get('name') || '').trim();
+    if (!name) { toast('Укажите название поездки'); return; }
+    let t = state.trips.find(function (x) { return x.id === form.dataset.id; });
+    const isNew = !t;
+    if (isNew) t = { id: uid(), places: [], expenses: [], checklists: [], bookings: [], notes: [] };
+    const prevDest = t.destination;
+    const start = String(fd.get('start') || '');
+    const end = String(fd.get('end') || start);
+    if (!parseISO(start) || !parseISO(end)) { toast('Проверьте даты поездки'); return; }
+    if (parseISO(end) < parseISO(start)) { toast('Конец поездки не может быть раньше начала'); form.elements.end.focus(); return; }
+    const days = dayCount({ start: start, end: end });
+    if (days > MAX_DAYS) { toast('Максимальная длительность поездки — ' + MAX_DAYS + ' дней'); return; }
+    if (days !== dayCount(t)) ui.mapDay = 'all';
+    let moved = 0;
+    t.places.forEach(function (p) {
+      if (p.day != null && p.day >= days) { p.day = null; moved++; }
+    });
+    Object.assign(t, { name: name, destination: String(fd.get('destination') || '').trim(), start: start, end: end, currency: String(fd.get('currency') || 'RUB'), budget: fd.get('budget') ? Number(fd.get('budget')) : null, color: fd.get('color') || TRIP_COLORS[0], emoji: fd.get('emoji') || '🧳' });
+    if (t.destination !== prevDest) t.center = null;
+    if (isNew) state.trips.push(t);
+    scheduleSave(); closeModal();
+    if (isNew) go('/trip/' + t.id + '/itinerary'); else { renderTopbar(); render(); }
+    if (moved) toast('Сохранено. В «Идеи» перенесено ' + moved + ' ' + plural(moved, 'место', 'места', 'мест'));
+    else toast(isNew ? 'Поездка создана — добавьте первые места' : 'Сохранено');
+  }
+
+  const actions = {
+    'open-trip': function (el) { go('/trip/' + el.dataset.id + '/itinerary'); },
+    'new-trip': function () { openTripModal(null); },
+    'edit-trip': function () { openTripModal(currentTrip()); },
+    'delete-trip': function () {
+      const t = currentTrip(); if (!t) return;
+      deleteWithConfirm('Удалить поездку «' + t.name + '» со всеми местами, расходами и списками?', function () {
+        state.trips = state.trips.filter(function (x) { return x.id !== t.id; });
+        scheduleSave(); go('/');
+        toast('Поездка удалена');
+      });
+    },
+    'duplicate-trip': function () {
+      const t = currentTrip(); if (!t) return;
+      const copy = JSON.parse(JSON.stringify(t));
+      copy.id = uid(); copy.name = t.name + ' (копия)';
+      ['places', 'expenses', 'checklists', 'bookings', 'notes'].forEach(function (k) { (copy[k] || []).forEach(function (x) { x.id = uid(); }); });
+      (copy.checklists || []).forEach(function (c) { (c.items || []).forEach(function (i) { i.id = uid(); }); });
+      state.trips.push(copy); scheduleSave(); closeModal();
+      go('/trip/' + copy.id + '/itinerary'); toast('Поездка продублирована');
+    },
+    'pick-color': function (el) { const f = el.closest('form'); f.elements.color.value = el.dataset.color; f.dataset.dirty = '1'; $$('.swatch', f).forEach(function (s) { s.classList.toggle('sel', s === el); }); },
+    'pick-emoji': function (el) { const f = el.closest('form'); f.elements.emoji.value = el.dataset.emoji; f.dataset.dirty = '1'; $$('.emoji', f).forEach(function (s) { s.classList.toggle('sel', s === el); }); }
+  };
+
+  return { home: renderHome, hero: tripHero, submit: submitTrip, actions };
+})();
+</script>

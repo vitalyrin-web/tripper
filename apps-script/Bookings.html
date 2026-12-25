@@ -1,0 +1,81 @@
+<script>
+'use strict';
+const Bookings = (function () {
+  const BOOK_TYPES = {
+    flight: { label: 'Перелёт', icon: 'plane', color: '#3f52e3' },
+    hotel: { label: 'Отель / жильё', icon: 'bed', color: '#e23e57' },
+    train: { label: 'Поезд', icon: 'train', color: '#17a2b8' },
+    car: { label: 'Авто / трансфер', icon: 'car', color: '#6c757d' },
+    restaurant: { label: 'Ресторан', icon: 'utensils', color: '#ec9b3b' },
+    event: { label: 'Событие / билет', icon: 'ticket', color: '#5a378c' },
+    tour: { label: 'Экскурсия', icon: 'camera', color: '#17b978' },
+    other: { label: 'Другое', icon: 'pin', color: '#6c757d' }
+  };
+  /* ---------- Бронирования ---------- */
+  function renderBookings(t) {
+    const list = (t.bookings || []).slice().sort(function (a, b) { return String(a.start || '').localeCompare(String(b.start || '')); });
+    return '<div class="section-head"><h2>Бронирования</h2><button class="btn" data-action="add-booking">' + icon('plus', 18) + ' Добавить бронь</button></div>' +
+      (list.length ? '<div class="cards-grid">' + list.map(function (b) {
+        const ty = BOOK_TYPES[b.type] || BOOK_TYPES.other;
+        return '<div class="card pad booking"><div class="b-head"><span class="cat-ico" style="color:' + ty.color + ';background:' + rgba(ty.color, .12) + '">' + icon(ty.icon, 18) + '</span>' +
+          '<div class="main"><div class="name">' + esc(b.title) + '</div><div class="muted small">' + ty.label + (b.start ? ' · ' + fmtDateTime(b.start) : '') + (b.end ? (b.start ? ' — ' : ' до ') + fmtDateTime(b.end) : '') + '</div></div>' +
+          '<div class="acts"><button class="btn ghost sm icon" data-action="edit-booking" data-id="' + b.id + '" aria-label="Изменить">' + icon('edit', 14) + '</button><button class="btn ghost sm icon danger" data-action="delete-booking" data-id="' + b.id + '" aria-label="Удалить">' + icon('trash', 14) + '</button></div></div>' +
+          (b.address ? '<div class="b-row">' + icon('pin', 14) + ' ' + esc(b.address) + (b.lat != null ? ' <a href="#" data-action="show-booking-on-map" data-id="' + b.id + '">на карте</a>' : '') + '</div>' : '') +
+          (b.confirmation ? '<div class="b-row">' + icon('key', 14) + ' Код бронирования:<code>' + esc(b.confirmation) + '</code></div>' : '') +
+          (b.cost ? '<div class="b-row">' + icon('wallet', 14) + ' ' + fmtMoney(b.cost, b.currency || t.currency) + '</div>' : '') +
+          (b.notes ? '<div class="b-row muted">' + esc(b.notes) + '</div>' : '') +
+          (safeUrl(b.url) ? '<a class="btn secondary sm" href="' + esc(safeUrl(b.url)) + '" target="_blank" rel="noopener noreferrer">' + icon('external', 14) + ' Открыть ссылку</a>' : '') + '</div>';
+      }).join('') + '</div>' : '<div class="card empty">Броней пока нет. Добавьте перелёт, отель или ресторан — всё будет в одном месте.</div>');
+  }
+  function openBookingModal(existing) {
+    const t = currentTrip();
+    if (!t) return;
+    const b = existing || { id: uid(), type: 'flight', title: '', start: t.start ? t.start + 'T12:00' : '', end: '', address: '', lat: null, lng: null, confirmation: '', url: '', cost: null, currency: t.currency, notes: '' };
+    openModal(existing ? 'Редактировать бронь' : 'Новая бронь',
+      '<form data-form="booking" data-id="' + b.id + '" data-new="' + (existing ? '0' : '1') + '">' +
+      '<input type="hidden" name="lat" value="' + (b.lat == null ? '' : b.lat) + '"><input type="hidden" name="lng" value="' + (b.lng == null ? '' : b.lng) + '">' +
+      '<div class="row"><div class="field"><label>Тип</label><select class="input" name="type">' + Object.keys(BOOK_TYPES).map(function (k) { return '<option value="' + k + '"' + (b.type === k ? ' selected' : '') + '>' + BOOK_TYPES[k].label + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>Название *</label><input class="input" name="title" required value="' + esc(b.title) + '" placeholder="S7 1234 Москва → Токио"></div></div>' +
+      '<div class="row"><div class="field"><label>Начало</label><input class="input" name="start" type="datetime-local" value="' + esc(b.start || '') + '"></div><div class="field"><label>Окончание</label><input class="input" name="end" type="datetime-local" value="' + esc(b.end || '') + '"></div></div>' +
+      '<div class="field"><label>Место / адрес</label>' + Search.box('booking-search', 'Отель, аэропорт, ресторан…') + '<input class="input" name="address" style="margin-top:8px" value="' + esc(b.address) + '" placeholder="Адрес текстом"></div>' +
+      '<div class="field"><label>Код бронирования</label><input class="input" name="confirmation" value="' + esc(b.confirmation) + '" placeholder="ABC123"></div>' +
+      '<div class="row"><div class="field"><label>Стоимость</label><input class="input" name="cost" type="number" min="0" step="0.01" value="' + esc(b.cost) + '"></div><div class="field"><label>Валюта</label><select class="input" name="currency">' + currencyOptions(b.currency || t.currency).join('') + '</select></div></div>' +
+      '<div class="field"><label>Ссылка</label><input class="input" name="url" type="url" value="' + esc(b.url || '') + '" placeholder="https://"></div>' +
+      '<div class="field"><label>Заметка</label><textarea class="input" name="notes" rows="2">' + esc(b.notes || '') + '</textarea></div>' +
+      '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (existing ? 'Сохранить' : 'Добавить') + '</button></div></form>');
+    Search.wire('booking-search', t.destination, function (r) {
+      const f = $('form[data-form="booking"]');
+      f.elements.lat.value = r.lat; f.elements.lng.value = r.lng; f.elements.address.value = r.address;
+    });
+  }
+  function submitBooking(form) {
+    const t = currentTrip();
+    if (!t) return;
+    const fd = new FormData(form);
+    const title = String(fd.get('title') || '').trim();
+    if (!title) { toast('Укажите название брони'); return; }
+    const start = fd.get('start'), end = fd.get('end');
+    if ((start && !parseISO(start)) || (end && !parseISO(end))) { toast('Проверьте даты брони'); return; }
+    if (start && end && parseISO(end) < parseISO(start)) { toast('Окончание брони не может быть раньше начала'); form.elements.end.focus(); return; }
+    const url = safeUrl(fd.get('url'));
+    if (fd.get('url') && !url) { toast('Укажите ссылку с http:// или https://'); return; }
+    const data = { type: fd.get('type') || 'other', title: title, start: start, end: end, address: String(fd.get('address') || '').trim(), lat: fd.get('lat') ? Number(fd.get('lat')) : null, lng: fd.get('lng') ? Number(fd.get('lng')) : null, confirmation: String(fd.get('confirmation') || '').trim(), url: url, cost: fd.get('cost') ? Number(fd.get('cost')) : null, currency: fd.get('currency') || t.currency, notes: String(fd.get('notes') || '').trim() };
+    let b = t.bookings.find(function (x) { return x.id === form.dataset.id; });
+    if (!b) { b = Object.assign({ id: uid() }, data); t.bookings.push(b); } else { Object.assign(b, data); }
+    scheduleSave(); closeModal(); render();
+    toast('Бронь сохранена');
+  }
+
+  const actions = {
+    'add-booking': function () { openBookingModal(null); },
+    'edit-booking': function (el) { const t = currentTrip(); const b = t && t.bookings.find(function (x) { return x.id === el.dataset.id; }); if (b) openBookingModal(b); },
+    'delete-booking': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const b = t.bookings.find(function (x) { return x.id === el.dataset.id; }); if (!b) return;
+      deleteWithConfirm('Удалить бронь «' + b.title + '»?', function () { t.bookings = t.bookings.filter(function (x) { return x.id !== b.id; }); scheduleSave(); render(); });
+    }
+  };
+
+  return { render: renderBookings, submit: submitBooking, types: BOOK_TYPES, actions };
+})();
+</script>

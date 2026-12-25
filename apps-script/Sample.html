@@ -1,0 +1,50 @@
+<script>
+'use strict';
+/* ---------- Пример поездки ---------- */
+function sampleState() {
+  const t = { id: uid(), name: 'Токио за 5 дней', destination: 'Токио, Япония', start: '2027-03-20', end: '2027-03-24', currency: 'RUB', emoji: '🌸', color: '#e23e57', budget: 150000, center: { lat: 35.68, lng: 139.76 }, places: [], expenses: [], checklists: [], bookings: [], notes: [] };
+  const counter = { v: 0 };
+  const P = function (name, address, lat, lng, cat, day, time, notes, cost) {
+    counter.v += 1;
+    t.places.push({ id: 'sample_p' + counter.v, name: name, address: address, lat: lat, lng: lng, category: cat, day: day, time: time, notes: notes || '', cost: cost == null ? null : cost, currency: 'RUB', order: counter.v * 10 });
+  };
+  P('Отель в Сибуе', 'Сибуя, Токио', 35.6585, 139.7005, 'hotel', 0, '14:00', 'Заселение после 15:00', 42000);
+  P('Переход Сибуя', 'Сибуя, Токио', 35.6595, 139.7005, 'sight', 0, '16:00', 'Самый оживлённый переход мира');
+  P('Статуя Хатико', 'Сибуя, Токио', 35.6586, 139.7016, 'sight', 0, '16:30');
+  P('Итиран рамэн', 'Сибуя, Токио', 35.6612, 139.6998, 'food', 0, '18:30', '', 900);
+  P('SHIBUYA SKY', 'Сибуя, Токио', 35.6585, 139.7016, 'activity', 0, '20:00', 'Смотровая на закате — брать билеты заранее', 2500);
+  P('Такэсита-дори', 'Харадзюку, Токио', 35.6717, 139.7048, 'shop', 1, '10:00');
+  P('Мэйдзи-дзингу', 'Харадзюку, Токио', 35.6764, 139.6993, 'sight', 1, '11:30');
+  P('Afuri рамэн (Юцуку)', 'Харадзюку, Токио', 35.6723, 139.7049, 'food', 1, '13:00', '', 1100);
+  P('Смотровая Tokyo Metropolitan Building', 'Синдзюку, Токио', 35.6896, 139.6917, 'sight', 1, '16:00', 'Бесплатная смотровая на 45-м этаже');
+  P('Кабукитё и Омоид Ёкочо', 'Синдзюку, Токио', 35.6948, 139.7034, 'activity', 1, '19:00');
+  P('Храм Сэнсо-дзи', 'Асакуса, Токио', 35.7148, 139.7967, 'sight', 2, '09:00');
+  P('Улица Накамисэ', 'Асакуса, Токио', 35.7119, 139.7962, 'shop', 2, '10:30');
+  P('Tokyo Skytree', 'Осиагэ, Токио', 35.7101, 139.8107, 'activity', 2, '13:00', '', 2100);
+  P('Парк Уэно', 'Уэно, Токио', 35.715, 139.7725, 'sight', 3, '10:00');
+  P('Акихабара', 'Акихабара, Токио', 35.7022, 139.7726, 'shop', 3, '14:00');
+  P('Uobei суши (Гиндза)', 'Гиндза, Токио', 35.672, 139.7645, 'food', 3, '19:30', '', 1500);
+  P('Рынок Цукидзи', 'Цукидзи, Токио', 35.6654, 139.7707, 'food', 4, '09:00');
+  P('Одайба: статуя Гандама', 'Одайба, Токио', 35.6247, 139.7764, 'activity', 4, '14:00');
+  P('Nintendo Tokyo', 'Сибуя, Токио', 35.6591, 139.7005, 'shop', null, '', 'Зайти, если останется время');
+  t.expenses = [
+    { id: 'sample_e1', name: 'Перелёт Москва → Токио (S7)', category: 'flight', amount: 72000, currency: 'RUB', date: '2027-03-20', paidBy: 'Я', split: 2, note: '' },
+    { id: 'sample_e2', name: 'Отель в Сибуе, 5 ночей', category: 'stay', amount: 42000, currency: 'RUB', date: '2027-03-20', paidBy: 'Я', split: 2, note: '' },
+    { id: 'sample_e3', name: 'Suica + транспорт', category: 'transport', amount: 2500, currency: 'RUB', date: '2027-03-20', paidBy: '', split: 1, note: '' },
+    { id: 'sample_e4', name: 'Билеты на смотровые', category: 'activities', amount: 6000, currency: 'RUB', date: '2027-03-21', paidBy: '', split: 1, note: 'Skytree и Shibuya Sky' }
+  ];
+  t.checklists = [
+    { id: 'sample_c1', name: 'Документы', items: [{ id: 'sample_i1', text: 'Паспорт', done: true }, { id: 'sample_i2', text: 'Виза / приглашение', done: false }, { id: 'sample_i3', text: 'Полис страхования', done: true }, { id: 'sample_i4', text: 'Билеты (офлайн-копии)', done: false }] },
+    { id: 'sample_c2', name: 'Техника', items: [{ id: 'sample_i5', text: 'Зарядка и кабели', done: true }, { id: 'sample_i6', text: 'Пауэрбанк', done: false }, { id: 'sample_i7', text: 'Переходник для розеток', done: false }] }
+  ];
+  t.bookings = [
+    { id: 'sample_b1', type: 'flight', title: 'S7 1234 Москва → Токио', start: '2027-03-20T09:30', end: '2027-03-20T19:10', address: 'Шереметьево (SVO) → Нарита (NRT)', lat: null, lng: null, confirmation: 'ABC123', url: 'https://www.s7.ru/', cost: 72000, currency: 'RUB', notes: '' },
+    { id: 'sample_b2', type: 'hotel', title: 'Отель в Сибуе, 5 ночей', start: '2027-03-20T15:00', end: '2027-03-25T11:00', address: 'Сибуя, Токио', lat: 35.6585, lng: 139.7005, confirmation: 'WL-88112', url: '', cost: 42000, currency: 'RUB', notes: 'Ранний заезд — попросить по почте' }
+  ];
+  t.notes = [
+    { id: 'sample_n1', title: 'Транспорт', text: 'Suica можно пополнить в аэропорту на вокзале. Для Токио JR Pass не нужен — дешевле оплачивать по карте.' },
+    { id: 'sample_n2', title: 'Билеты', text: 'Shibuya Sky и Skytree — покупать за 2–3 недели, на закат разбирают быстро.' }
+  ];
+  return { version: 1, trips: [t] };
+}
+</script>

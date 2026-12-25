@@ -1,0 +1,16 @@
+{
+  "name": "tripper-tests",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "test": "node run-tests.mjs",
+    "test:ui": "playwright test",
+    "test:backend": "node test-backend.mjs",
+    "test:regression": "node run-tests.mjs --regression"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.56.1",
+    "leaflet": "1.9.4"
+  }
+}

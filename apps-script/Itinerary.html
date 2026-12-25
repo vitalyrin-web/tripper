@@ -1,0 +1,281 @@
+<script>
+'use strict';
+const Itinerary = (function () {
+  const CATS = {
+    sight: { label: 'Достопримечательность', icon: 'camera', color: '#3f52e3' },
+    food: { label: 'Еда и напитки', icon: 'utensils', color: '#ec9b3b' },
+    hotel: { label: 'Жильё', icon: 'bed', color: '#e23e57' },
+    shop: { label: 'Шопинг', icon: 'bag', color: '#5a378c' },
+    activity: { label: 'Развлечение', icon: 'sparkles', color: '#17a2b8' },
+    transport: { label: 'Транспорт', icon: 'car', color: '#6c757d' },
+    other: { label: 'Другое', icon: 'pin', color: '#6c757d' }
+  };
+  const distanceFormat = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+  function distKm(a, b) {
+    const R = 6371, k = Math.PI / 180;
+    const dLat = (b.lat - a.lat) * k, dLng = (b.lng - a.lng) * k;
+    const s = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(a.lat * k) * Math.cos(b.lat * k) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.sqrt(Math.min(1, s)));
+  }
+  function fmtDistance(km) {
+    if (km > 0 && km < 0.001) return 'менее 1 м';
+    if (km < 1) return Math.round(km * 1000) + ' м';
+    return distanceFormat.format(km) + ' км';
+  }
+  function routeLength(items) {
+    const pts = items.filter(hasCoordinates);
+    let total = 0;
+    for (let i = 1; i < pts.length; i++) total += distKm(pts[i - 1], pts[i]);
+    return total;
+  }
+  function optimizeOrder(items) {
+    const route = items.filter(hasCoordinates);
+    // Сохраняем старт и встречи с заданным временем. Улучшаем только участки между ними.
+    for (let i = 1; i < route.length; i++) {
+      if (route[i].time) continue;
+      let nearest = i, best = Infinity;
+      for (let k = i; k < route.length && !route[k].time; k++) {
+        const distance = distKm(route[i - 1], route[k]);
+        if (distance < best) { best = distance; nearest = k; }
+      }
+      if (nearest !== i) route.splice(i, 0, route.splice(nearest, 1)[0]);
+    }
+    let improved = true, guard = 0;
+    while (improved && guard < 50) {
+      improved = false; guard++;
+      for (let i = 1; i < route.length - 1; i++) {
+        if (route[i].time) continue;
+        for (let k = i + 1; k < route.length && !route[k].time; k++) {
+          const before = distKm(route[i - 1], route[i]) + (k + 1 < route.length ? distKm(route[k], route[k + 1]) : 0);
+          const after = distKm(route[i - 1], route[k]) + (k + 1 < route.length ? distKm(route[i], route[k + 1]) : 0);
+          if (after < before - 1e-9) {
+            const seg = route.slice(i, k + 1).reverse();
+            route.splice.apply(route, [i, seg.length].concat(seg));
+            improved = true;
+          }
+        }
+      }
+    }
+    let index = 0;
+    return items.map(function (p) { return hasCoordinates(p) ? route[index++] : p; });
+  }
+  function dayList(trip) {
+    const out = [];
+    const d = parseISO(trip.start);
+    const count = Math.min(MAX_DAYS, dayCount(trip));
+    for (let i = 0; i < count; i++) {
+      out.push(d.toISOString().split('T')[0].replace(/^\+0?/, ''));
+      d.setUTCDate(d.getUTCDate() + 1);
+    }
+    return out;
+  }
+  function itineraryData(trip) {
+    const days = dayList(trip);
+    const groups = days.map(function () { return []; });
+    const ideas = [];
+    trip.places.forEach(function (p) {
+      if (Number.isInteger(p.day) && groups[p.day]) groups[p.day].push(p);
+      else ideas.push(p);
+    });
+    groups.forEach(function (items) { items.sort(byOrder); });
+    ideas.sort(byOrder);
+    return { days: days, groups: groups, ideas: ideas };
+  }
+  function byOrder(a, b) { return (a.order || 0) - (b.order || 0); }
+  function placesForDay(trip, day) {
+    const count = Math.min(MAX_DAYS, dayCount(trip));
+    return trip.places.filter(function (p) {
+      return day == null ? p.day == null || p.day < 0 || p.day >= count : p.day === day;
+    }).sort(byOrder);
+  }
+  function assignOrders(items) {
+    items.forEach(function (p, i) { p.order = i * 10; });
+  }
+  function movePlaceToEnd(trip, p, day) {
+    p.day = day;
+    const items = placesForDay(trip, day);
+    assignOrders(items.filter(function (x) { return x !== p; }).concat(p));
+  }
+  let dragId = null;
+  function findPlace(id) { const t = currentTrip(); return t ? t.places.find(function (x) { return x.id === id; }) : null; }
+  /* ---------- Маршрут ---------- */
+  function placeLink(p) {
+    const url = safeUrl(p.url);
+    return url ? '<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer" title="Открыть ссылку" aria-label="Открыть ссылку">' + icon('external', 16) + '</a>' : '';
+  }
+  function itemCard(t, p, i, arr) {
+    const cat = CATS[p.category] || CATS.other;
+    const prev = i > 0 ? arr[i - 1] : null;
+    const leg = prev && hasCoordinates(p) && hasCoordinates(prev) ? '<span class="leg">' + fmtDistance(distKm(prev, p)) + '</span>' : '';
+    return '<div class="item" draggable="true" data-id="' + p.id + '">' +
+      '<span class="handle" title="Перетащите в другой день или место">' + icon('grip', 16) + '</span>' +
+      '<span class="time">' + esc(p.time || '') + '</span>' +
+      '<span class="cat-ico" style="color:' + cat.color + ';background:' + rgba(cat.color, .12) + '">' + icon(cat.icon, 16) + '</span>' +
+      '<div class="main"><div class="name"><button class="linklike" data-action="edit-place" data-id="' + p.id + '">' + esc(p.name) + '</button>' + placeLink(p) + leg + '</div>' +
+      '<div class="addr">' + esc(p.address || '') + (p.notes ? ' · ' + esc(p.notes) : '') + '</div></div>' +
+      (p.cost ? '<span class="cost">' + fmtMoney(p.cost, p.currency || t.currency) + '</span>' : '') +
+      '<div class="acts">' + (hasCoordinates(p) ? '<button class="btn ghost sm icon" data-action="show-on-map" data-id="' + p.id + '" title="Показать на карте" aria-label="Показать на карте">' + icon('map', 14) + '</button>' : '') +
+      '<button class="btn ghost sm icon" data-action="move-day" data-id="' + p.id + '" title="Перенести в другой день" aria-label="Перенести в другой день">' + icon('calendar', 14) + '</button>' +
+      '<button class="btn ghost sm icon" data-action="edit-place" data-id="' + p.id + '" title="Изменить" aria-label="Изменить">' + icon('edit', 14) + '</button>' +
+      '<button class="btn ghost sm icon danger" data-action="delete-place" data-id="' + p.id + '" title="Удалить" aria-label="Удалить">' + icon('trash', 14) + '</button></div></div>';
+  }
+  function renderItinerary(t) {
+    const { days, groups, ideas } = itineraryData(t);
+    let html = '<div class="section-head"><h2>Маршрут по дням</h2><button class="btn" data-action="add-place" data-day="0">' + icon('plus', 18) + ' Добавить место</button></div>';
+    if (!days.length) html += '<div class="card empty">У поездки не заданы даты. <a href="#" data-action="edit-trip">Задать даты</a>, чтобы собрать маршрут по дням.</div>';
+    days.forEach(function (iso, i) {
+      const items = groups[i];
+      const length = routeLength(items);
+      html += '<div class="day"><div class="day-head"><div class="day-num" style="background:' + dayColor(i) + '">' + (i + 1) + '</div><div><h3>День ' + (i + 1) + '</h3><div class="sub">' + cap(weekday(iso)) + ', ' + fmtDate(iso, true) + (length ? ' · ' + fmtDistance(length) + ' по прямой' : '') + '</div></div><div class="spacer"></div>' +
+        (items.length > 2 ? '<button class="btn ghost sm" data-action="optimize-day" data-day="' + i + '" title="Сократить путь, сохранив позиции мест с заданным временем и без координат">' + icon('route', 14) + ' Оптимизировать</button>' : '') +
+        '<button class="btn secondary sm icon" data-action="add-place" data-day="' + i + '" aria-label="Добавить место">' + icon('plus', 14) + '</button></div>' +
+        '<div class="items" data-drop-day="' + i + '">' + items.map(function (p, idx, arr) { return itemCard(t, p, idx, arr); }).join('') + '</div></div>';
+    });
+    html += '<div class="day"><div class="day-head"><div class="day-num ghost">' + icon('star', 16) + '</div><div><h3>Идеи</h3><div class="sub">Места без дня — перетащите в нужный день или нажмите «Перенести в другой день» в строке места</div></div><div class="spacer"></div>' +
+      '<button class="btn secondary sm icon" data-action="add-place" data-day="" aria-label="Добавить идею">' + icon('plus', 14) + '</button></div>' +
+      '<div class="items" data-drop-day="">' + ideas.map(function (p, idx, arr) { return itemCard(t, p, idx, arr); }).join('') + '</div></div>';
+    return html;
+  }
+  function wireDnD(root) {
+    $$('.item', root).forEach(function (el) {
+      el.addEventListener('dragstart', function (e) { dragId = el.dataset.id; e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setData('text/plain', dragId); } catch (err) { /* ignore */ } el.classList.add('dragging'); });
+      el.addEventListener('dragend', function () { dragId = null; el.classList.remove('dragging'); $$('.drop-before,.drop-after', root).forEach(function (x) { x.classList.remove('drop-before', 'drop-after'); }); });
+      el.addEventListener('dragover', function (e) { if (!dragId) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move'; const r = el.getBoundingClientRect(); el.classList.toggle('drop-before', e.clientY < r.top + r.height / 2); el.classList.toggle('drop-after', e.clientY >= r.top + r.height / 2); });
+      el.addEventListener('dragleave', function () { el.classList.remove('drop-before', 'drop-after'); });
+      el.addEventListener('drop', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        el.classList.remove('drop-before', 'drop-after');
+        const r = el.getBoundingClientRect();
+        handleDrop(dragId, el.dataset.id, e.clientY < r.top + r.height / 2, null);
+      });
+    });
+    $$('[data-drop-day]', root).forEach(function (zone) {
+      zone.addEventListener('dragover', function (e) { if (!dragId) return; e.preventDefault(); zone.classList.add('over'); });
+      zone.addEventListener('dragleave', function () { zone.classList.remove('over'); });
+      zone.addEventListener('drop', function (e) { e.preventDefault(); zone.classList.remove('over'); handleDrop(dragId, null, true, zone.dataset.dropDay); });
+    });
+  }
+  function handleDrop(dragId, targetId, before, targetDayRaw) {
+    const t = currentTrip();
+    if (!t || !dragId) return;
+    const p = t.places.find(function (x) { return x.id === dragId; });
+    if (!p) return;
+    if (targetId && targetId !== dragId) {
+      const tgt = t.places.find(function (x) { return x.id === targetId; });
+      if (!tgt) return;
+      const day = Number.isInteger(tgt.day) && tgt.day >= 0 && tgt.day < Math.min(MAX_DAYS, dayCount(t)) ? tgt.day : null;
+      const group = placesForDay(t, day);
+      const items = group.filter(function (x) { return x !== p; });
+      const idx = items.indexOf(tgt);
+      items.splice(before ? idx : idx + 1, 0, p);
+      assignOrders(items);
+      p.day = day;
+    } else if (!targetId) {
+      const day = (targetDayRaw === '' || targetDayRaw == null) ? null : Number(targetDayRaw);
+      movePlaceToEnd(t, p, day);
+    } else { return; }
+    scheduleSave(); render();
+  }
+
+  /* ---------- Модальное окно места ---------- */
+  function openPlaceModal(day, existing, preset) {
+    const t = currentTrip();
+    if (!t) return;
+    const days = dayList(t);
+    const p = existing || Object.assign({ id: uid(), category: 'sight', day: day }, preset);
+    openModal(existing ? 'Редактировать место' : 'Добавить место',
+      '<form data-form="place" data-id="' + p.id + '" data-new="' + (existing ? '0' : '1') + '">' +
+      '<input type="hidden" name="lat" value="' + esc(p.lat) + '"><input type="hidden" name="lng" value="' + esc(p.lng) + '">' +
+      '<div class="field"><label>Найти на карте</label>' + Search.box('place-search', 'Название или адрес, например: Сибуя, Токио') +
+      '<div id="place-chosen" style="margin-top:6px"' + (hasCoordinates(p) ? '' : ' hidden') + '><span class="chip">' + icon('pin', 12) + ' Координаты указаны</span> <button type="button" class="btn ghost sm" data-action="clear-place-coordinates">Сбросить координаты</button></div></div>' +
+      '<div class="field"><label>Название *</label><input class="input" name="name" required value="' + esc(p.name) + '"></div>' +
+      '<div class="field"><label>Адрес</label><input class="input" name="address" value="' + esc(p.address) + '"></div>' +
+      '<div class="row"><div class="field"><label>Категория</label><select class="input" name="category">' + Object.keys(CATS).map(function (k) { return '<option value="' + k + '"' + (p.category === k ? ' selected' : '') + '>' + CATS[k].label + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>День</label><select class="input" name="day"><option value=""' + (p.day == null ? ' selected' : '') + '>Идеи (без дня)</option>' + days.map(function (iso, i) { return '<option value="' + i + '"' + (p.day === i ? ' selected' : '') + '>День ' + (i + 1) + ' · ' + fmtDate(iso) + '</option>'; }).join('') + '</select></div></div>' +
+      '<div class="row"><div class="field"><label>Время</label><input class="input" name="time" type="time" value="' + esc(p.time) + '"></div>' +
+      '<div class="field"><label>Ссылка (сайт, билеты)</label><input class="input" name="url" type="url" value="' + esc(p.url) + '" placeholder="https://"></div></div>' +
+      '<div class="row"><div class="field"><label>Стоимость входа</label><input class="input" name="cost" type="number" min="0" step="0.01" value="' + esc(p.cost) + '" placeholder="0"></div>' +
+      '<div class="field"><label>Валюта</label><select class="input" name="currency">' + currencyOptions(p.currency || t.currency).join('') + '</select></div></div>' +
+      '<div class="field"><label>Заметка</label><textarea class="input" name="notes" rows="2">' + esc(p.notes || '') + '</textarea></div>' +
+      '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (existing ? 'Сохранить' : 'Добавить') + '</button></div></form>');
+    Search.wire('place-search', t.destination, function (r) {
+      const f = $('form[data-form="place"]');
+      f.elements.lat.value = r.lat; f.elements.lng.value = r.lng;
+      if (!f.elements.address.value) f.elements.address.value = r.address;
+      if (!f.elements.name.value) f.elements.name.value = r.name || r.address;
+      $('#place-chosen').hidden = false;
+    });
+  }
+  function submitPlace(form) {
+    const t = currentTrip();
+    if (!t) return;
+    const fd = new FormData(form);
+    const id = form.dataset.id;
+    const isNew = form.dataset.new === '1';
+    const name = String(fd.get('name') || '').trim();
+    if (!name) { toast('Укажите название места'); return; }
+    const url = safeUrl(fd.get('url'));
+    if (fd.get('url') && !url) { toast('Укажите ссылку с http:// или https://'); return; }
+    const dayRaw = fd.get('day');
+    const data = {
+      name: name, address: String(fd.get('address') || '').trim(), category: fd.get('category') || 'other',
+      day: (dayRaw === '' || dayRaw == null) ? null : Number(dayRaw), time: fd.get('time') || '',
+      lat: fd.get('lat') ? Number(fd.get('lat')) : null, lng: fd.get('lng') ? Number(fd.get('lng')) : null,
+      cost: fd.get('cost') ? Number(fd.get('cost')) : null, currency: fd.get('currency') || t.currency,
+      url: url, notes: String(fd.get('notes') || '').trim()
+    };
+    const p = isNew ? { id: id } : findPlace(id);
+    if (!p) return;
+    const append = isNew || p.day !== data.day;
+    Object.assign(p, data);
+    if (isNew) t.places.push(p);
+    if (append) movePlaceToEnd(t, p, data.day);
+    scheduleSave(); closeModal(); render();
+    toast(isNew ? 'Место добавлено' : 'Сохранено');
+  }
+
+  const actions = {
+    'add-place': function (el) { openPlaceModal(el.dataset.day === '' || !dayCount(currentTrip()) ? null : Number(el.dataset.day), null); },
+    'edit-place': function (el) { const p = findPlace(el.dataset.id); if (p) openPlaceModal(p.day, p); },
+    'clear-place-coordinates': function (el) {
+      const f = el.form;
+      f.elements.lat.value = ''; f.elements.lng.value = '';
+      f.dataset.dirty = '1';
+      $('#place-chosen').hidden = true;
+    },
+    'delete-place': function (el) {
+      const p = findPlace(el.dataset.id); if (!p) return;
+      deleteWithConfirm('Удалить «' + p.name + '» из маршрута?', function () { const t = currentTrip(); t.places = t.places.filter(function (x) { return x.id !== p.id; }); scheduleSave(); render(); });
+    },
+    'move-day': function (el) {
+      const t = currentTrip(), p = findPlace(el.dataset.id); if (!t || !p) return;
+      const days = dayList(t);
+      openModal('Перенести в день', '<div class="tmpl-list"><button class="tmpl" data-action="move-to-day" data-id="' + p.id + '" data-day=""><span class="pl-num" style="background:#adb5bd">★</span><div class="main"><div class="name">Идеи (без дня)</div></div></button>' +
+        days.map(function (iso, i) { return '<button class="tmpl" data-action="move-to-day" data-id="' + p.id + '" data-day="' + i + '"><span class="pl-num" style="background:' + dayColor(i) + '">' + (i + 1) + '</span><div class="main"><div class="name">День ' + (i + 1) + '</div><div class="muted small">' + cap(weekday(iso)) + ', ' + fmtDate(iso, true) + '</div></div></button>'; }).join('') + '</div>');
+    },
+    'move-to-day': function (el) {
+      const t = currentTrip(), p = findPlace(el.dataset.id); if (!t || !p) return;
+      const day = el.dataset.day === '' ? null : Number(el.dataset.day);
+      movePlaceToEnd(t, p, day);
+      scheduleSave(); closeModal(); render();
+    },
+    'optimize-day': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const day = Number(el.dataset.day);
+      const items = placesForDay(t, day);
+      if (items.filter(hasCoordinates).length < 3) { toast('Нужно хотя бы 3 места с координатами'); return; }
+      const before = routeLength(items), opt = optimizeOrder(items);
+      const after = routeLength(opt);
+      if (after >= before - 1e-9) {
+        toast(items.some(function (p) { return p.time; }) ? 'С учётом заданного времени сократить маршрут не удалось' : 'Маршрут этого дня уже оптимальный');
+        return;
+      }
+      assignOrders(opt);
+      scheduleSave(); render();
+      toast('Маршрут дня ' + (day + 1) + ' оптимизирован: ' + fmtDistance(before) + ' → ' + fmtDistance(after));
+    }
+  };
+
+  return { render: renderItinerary, mount: function (trip, root) { wireDnD(root); }, submit: submitPlace, categories: CATS, data: itineraryData, find: findPlace, link: placeLink, openPlace: openPlaceModal, actions };
+})();
+</script>

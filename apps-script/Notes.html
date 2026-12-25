@@ -1,0 +1,41 @@
+<script>
+'use strict';
+const Notes = (function () {
+  /* ---------- Заметки ---------- */
+  function noteCard(n) {
+    return '<div class="card pad note"><div class="note-head"><input class="note-title" data-input="note-title" data-id="' + n.id + '" value="' + esc(n.title) + '" placeholder="Заголовок"><button class="btn ghost sm icon danger" data-action="delete-note" data-id="' + n.id + '" aria-label="Удалить заметку">' + icon('trash', 14) + '</button></div><textarea class="note-text" data-input="note-text" data-id="' + n.id + '" placeholder="Текст заметки">' + esc(n.text || '') + '</textarea></div>';
+  }
+  function renderNotes(t) {
+    const list = t.notes || [];
+    return '<div class="section-head"><h2>Заметки</h2><button class="btn" data-action="add-note">' + icon('plus', 18) + ' Новая заметка</button></div>' +
+      (list.length ? '<div class="cards-grid">' + list.map(noteCard).join('') + '</div>' : '<div class="card empty">Записывайте сюда идеи, ссылки и всё, что не влезает в маршрут.</div>');
+  }
+
+  const actions = {
+    'add-note': function () {
+      const t = currentTrip(); if (!t) return;
+      const blank = t.notes.find(function (n) { return !String(n.title || '').trim() && !String(n.text || '').trim(); });
+      if (!blank) {
+        t.notes.unshift({ id: uid(), title: '', text: '' });
+        scheduleSave(); render();
+      }
+      const el = blank ? $('.note-title[data-id="' + blank.id + '"]') : $('.note-title');
+      if (el) el.focus();
+    },
+    'delete-note': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const n = t.notes.find(function (x) { return x.id === el.dataset.id; }); if (!n) return;
+      deleteWithConfirm('Удалить заметку' + (n.title ? ' «' + n.title + '»' : '') + '?', function () { t.notes = t.notes.filter(function (x) { return x.id !== n.id; }); scheduleSave(); render(); });
+    }
+  };
+  function updateNote(el) {
+    const t = currentTrip();
+    if (!el || !t) return;
+    const n = t.notes.find(function (x) { return x.id === el.dataset.id; });
+    if (!n) return;
+    if (el.dataset.input === 'note-title') n.title = el.value; else n.text = el.value;
+    scheduleSave();
+  }
+  return { render: renderNotes, input: updateNote, actions };
+})();
+</script>

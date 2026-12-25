@@ -1,0 +1,243 @@
+<script>
+'use strict';
+const Packing = (function () {
+  const PACK_TEMPLATES = {
+    docs: { name: 'Документы', icon: 'ticket', items: ['Паспорт', 'Виза / приглашение', 'Полис страхования', 'Билеты (офлайн-копии)', 'Копии документов в облаке', 'Водительское удостоверение', 'Наличные и карты'] },
+    tech: { name: 'Техника', icon: 'camera', items: ['Зарядка и кабели', 'Пауэрбанк', 'Переходник для розеток', 'Наушники', 'Камера / карта памяти', 'Складная вилка-тройник'] },
+    city: { name: 'Городская поездка', icon: 'bag', items: ['Удобная обувь', 'Дождевик или зонт', 'Маленький рюкзак', 'Бутылка для воды', 'Аптечка', 'Солнцезащитные очки'] },
+    beach: { name: 'Пляж', icon: 'sparkles', items: ['Купальник', 'Солнцезащитный крем', 'Пляжное полотенце', 'Головной убор', 'Шлёпанцы', 'Маска и трубка'] },
+    hike: { name: 'Поход', icon: 'route', items: ['Треккинговые ботинки', 'Рюкзак 30–40 л', 'Дождевик', 'Фонарик', 'Термос', 'Аптечка', 'Треккинговые палки'] },
+    winter: { name: 'Зима', icon: 'globe', items: ['Термобельё', 'Флис', 'Пуховик', 'Перчатки и шапка', 'Тёплые носки', 'Крем от мороза'] }
+  };
+  // Количество у пункта сборов: целое от 1 до MAX_QTY. Меньше единицы пункт не нужен — его удаляют крестиком.
+  const MAX_QTY = 99;
+  // Количество из чужого файла: округляем и держим в пределах 1…MAX_QTY; всё нераспознаваемое — 1.
+  function itemQty(value) { const n = finiteNumber(value); return n == null ? 1 : Math.min(Math.max(Math.round(n), 1), MAX_QTY); }
+  function normalizeChecklist(cl) {
+    asTextFields(cl, ['name']);
+    if (cl.items == null) cl.items = [];
+    normalizeList(cl.items);
+    cl.items.forEach(function (it) { it.text = asText(it.text); it.done = it.done === true; it.qty = itemQty(it.qty); });
+  }
+
+  function checklistProgress(cl) {
+    let done = 0, total = 0;
+    cl.items.forEach(function (item) {
+      total += item.qty;
+      if (item.done) done += item.qty;
+    });
+    return { done: done, total: total };
+  }
+  function packingProgress(t, updatedList, updatedProgress) {
+    // Прогресс считается по вещам: пункт с количеством 4 — это четыре вещи, и галочка отмечает его целиком.
+    let done = 0, total = 0;
+    t.checklists.forEach(function (cl) {
+      const progress = cl === updatedList ? updatedProgress : checklistProgress(cl);
+      total += progress.total;
+      done += progress.done;
+    });
+    return { done: done, total: total };
+  }
+
+  /* ---------- Сборы ---------- */
+  function packingPercent(progress) {
+    return Math.round(progress.done / progress.total * 100) + '%';
+  }
+  function packingStat(progress) {
+    return '<span class="stat packing-stat">' + icon('check', 14) + ' Собрано <span>' + packingPercent(progress) + '</span></span>';
+  }
+  function quantityInput(qty, label, attributes) {
+    return '<input type="number" inputmode="numeric" min="1" max="' + MAX_QTY + '" step="1" required' +
+      ' class="qty-input' + (qty > 1 ? ' many' : '') + '" value="' + qty + '" aria-label="' + esc(label) + '"' +
+      ' title="Количество от 1 до ' + MAX_QTY + '"' + attributes + '>';
+  }
+  function itemRow(cl, it) {
+    const qty = it.qty;
+    return '<li class="' + (it.done ? 'done' : '') + '" data-id="' + it.id + '"><label><input type="checkbox" data-change="toggle-item" data-cl="' + cl.id + '" data-id="' + it.id + '"' + (it.done ? ' checked' : '') + '><span></span><span class="cl-text">' + esc(it.text) + '</span></label>' +
+      '<span class="qty" role="group" aria-label="' + esc(it.text) + '">' +
+        '<button type="button" class="btn ghost sm icon" data-action="qty-dec" data-cl="' + cl.id + '" data-id="' + it.id + '" title="Меньше" aria-label="Убавить количество"' + (qty <= 1 ? ' disabled' : '') + '>−</button>' +
+        quantityInput(qty, 'Количество для «' + it.text + '»', ' data-change="qty" data-cl="' + cl.id + '" data-id="' + it.id + '"') +
+        '<span class="qty-val' + (qty > 1 ? ' many' : '') + '">' + qty + '</span>' +
+        '<button type="button" class="btn ghost sm icon" data-action="qty-inc" data-cl="' + cl.id + '" data-id="' + it.id + '" title="Больше" aria-label="Прибавить количество"' + (qty >= MAX_QTY ? ' disabled' : '') + '>+</button></span>' +
+      '<button class="btn ghost sm icon" data-action="delete-item" data-cl="' + cl.id + '" data-id="' + it.id + '" aria-label="Удалить пункт">' + icon('x', 14) + '</button></li>';
+  }
+  function checklistHtml(t, cl) {
+    const items = cl.items || [];
+    // Счётчик и полоса — по вещам, как и общий прогресс поездки.
+    const { done, total } = checklistProgress(cl);
+    return '<div class="card checklist" data-cl="' + cl.id + '"><div class="cl-head"><h3>' + esc(cl.name) + '</h3><span class="muted small" title="Собрано ' + done + ' из ' + total + '">' + done + '/' + total + '</span>' +
+      '<button class="btn ghost sm icon" data-action="rename-checklist" data-id="' + cl.id + '" title="Переименовать список" aria-label="Переименовать список">' + icon('edit', 14) + '</button>' +
+      '<button class="btn ghost sm icon danger" data-action="delete-checklist" data-id="' + cl.id + '" aria-label="Удалить список" title="Удалить список">' + icon('trash', 14) + '</button></div>' +
+      '<div class="progress"><div style="width:' + (total ? done / total * 100 : 0) + '%"></div></div>' +
+      '<ul class="cl-items">' + items.map(function (it) { return itemRow(cl, it); }).join('') + '</ul>' +
+      '<form class="cl-add" data-form="add-item" data-cl="' + cl.id + '"><input class="input" name="text" placeholder="Добавить пункт" autocomplete="off">' +
+      quantityInput(1, 'Количество нового пункта', ' name="qty"') +
+      '<button class="btn sm icon" type="submit" aria-label="Добавить">' + icon('plus', 16) + '</button></form></div>';
+  }
+  function renderPacking(t) {
+    const lists = t.checklists || [];
+    return '<div class="section-head"><h2>Сборы</h2><div class="btns"><button class="btn secondary" data-action="packing-templates">' + icon('sparkles', 16) + ' Готовые списки</button><button class="btn" data-action="add-checklist">' + icon('plus', 16) + ' Новый список</button></div></div>' +
+      (lists.length ? '<div class="packing-grid">' + lists.map(function (cl) { return checklistHtml(t, cl); }).join('') + '</div>' : '<div class="card empty">Списков пока нет. Создайте свой или возьмите готовый — документы, техника, одежда.</div>');
+  }
+  function refreshChecklist(t, cl) {
+    const el = $('[data-cl="' + cl.id + '"]');
+    // Карточка перерисовывается целиком; набранное в поле «Добавить пункт» не должно при этом пропасть.
+    const field = el && $('input[name=text]', el);
+    const draft = field ? field.value : '';
+    const draftQty = el ? $('input[name=qty]', el).value : '1';
+    if (el) el.outerHTML = checklistHtml(t, cl);
+    const input = $('[data-cl="' + cl.id + '"] input[name=text]');
+    if (input) {
+      input.value = draft;
+      input.form.elements.qty.value = draftQty;
+    }
+    refreshPackingHeader(t);
+  }
+  function refreshPackingHeader(t, updatedList, updatedProgress) {
+    const stats = $('.trip-hero .stats');
+    if (!stats) return;
+    const progress = packingProgress(t, updatedList, updatedProgress);
+    const stat = $('.packing-stat', stats);
+    if (!progress.total) {
+      if (stat) stat.remove();
+    } else if (stat) {
+      $('span', stat).textContent = packingPercent(progress);
+    } else {
+      stats.insertAdjacentHTML('beforeend', packingStat(progress));
+    }
+  }
+  function updatePackingProgress(t, cl, row) {
+    row.classList.toggle('done', row.querySelector('input[type=checkbox]').checked);
+    const card = row.closest('.checklist');
+    const progress = checklistProgress(cl);
+    const { done, total } = progress;
+    const counter = $('.cl-head .small', card);
+    counter.textContent = done + '/' + total;
+    counter.title = 'Собрано ' + done + ' из ' + total;
+    $('.progress > div', card).style.width = done / total * 100 + '%';
+    refreshPackingHeader(t, cl, progress);
+    scheduleSave();
+  }
+  function changeQty(el, delta) {
+    const t = currentTrip(); if (!t) return;
+    const cl = t.checklists.find(function (x) { return x.id === el.dataset.cl; });
+    const it = cl && cl.items.find(function (x) { return x.id === el.dataset.id; });
+    if (!it) return;
+    const group = el.closest('.qty');
+    const input = $('.qty-input', group);
+    if (!delta && !input.validity.valid) {
+      input.value = it.qty;
+      toast('Укажите целое количество от 1 до ' + MAX_QTY);
+      return;
+    }
+    const next = delta ? itemQty(it.qty + delta) : input.valueAsNumber;
+    input.value = next;
+    if (next === it.qty) return;
+    it.qty = next;
+    // Сохраняем фокус и черновик нового пункта при изменении количества.
+    input.classList.toggle('many', next > 1);
+    const printed = $('.qty-val', group);
+    printed.textContent = next;
+    printed.classList.toggle('many', next > 1);
+    $('[data-action="qty-dec"]', group).disabled = next === 1;
+    $('[data-action="qty-inc"]', group).disabled = next === MAX_QTY;
+    updatePackingProgress(t, cl, group.closest('li'));
+  }
+
+  function openChecklistModal(cl) {
+    const id = cl ? ' data-id="' + cl.id + '"' : '';
+    openModal(cl ? 'Переименование списка' : 'Новый список',
+      '<form data-form="checklist"' + id + '>' +
+      '<div class="field"><label>Название списка *</label>' +
+      '<input class="input" name="name" required placeholder="Например: Аптечка" value="' + esc(cl && cl.name) + '"></div>' +
+      '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button>' +
+      '<button class="btn" type="submit">' + (cl ? 'Сохранить' : 'Создать') + '</button></div></form>');
+    if (cl) $('#modal-root input[name=name]').select();
+  }
+
+  const actions = {
+    'add-checklist': function () { openChecklistModal(); },
+    'rename-checklist': function (el) {
+      const t = currentTrip();
+      const cl = t && t.checklists.find(function (x) { return x.id === el.dataset.id; });
+      if (cl) openChecklistModal(cl);
+    },
+    'delete-checklist': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const cl = t.checklists.find(function (x) { return x.id === el.dataset.id; }); if (!cl) return;
+      deleteWithConfirm('Удалить список «' + cl.name + '»?', function () { t.checklists = t.checklists.filter(function (x) { return x.id !== cl.id; }); scheduleSave(); render(); });
+    },
+    'delete-item': function (el) {
+      const t = currentTrip(); if (!t) return;
+      const cl = t.checklists.find(function (x) { return x.id === el.dataset.cl; }); if (!cl) return;
+      cl.items = cl.items.filter(function (x) { return x.id !== el.dataset.id; });
+      scheduleSave(); refreshChecklist(t, cl);
+    },
+    'qty-inc': function (el) { changeQty(el, 1); },
+    'qty-dec': function (el) { changeQty(el, -1); },
+    'packing-templates': function () {
+      openModal('Готовые списки', '<p class="muted small" style="margin-bottom:12px">Добавим готовый список или дополним уже существующий.</p><div class="tmpl-list">' +
+        Object.keys(PACK_TEMPLATES).map(function (k) { const tp = PACK_TEMPLATES[k]; return '<div class="tmpl"><span class="cat-ico">' + icon(tp.icon, 18) + '</span><div class="main"><div class="name">' + tp.name + '</div><div class="muted small">' + tp.items.length + ' ' + plural(tp.items.length, 'пункт', 'пункта', 'пунктов') + '</div></div><button class="btn secondary sm" data-action="apply-template" data-key="' + k + '">Добавить</button></div>'; }).join('') + '</div>');
+    },
+    'apply-template': function (el) {
+      const t = currentTrip(), tp = PACK_TEMPLATES[el.dataset.key]; if (!t || !tp) return;
+      let cl = t.checklists.find(function (c) { return c.name === tp.name; });
+      if (!cl) { cl = { id: uid(), name: tp.name, items: [] }; t.checklists.push(cl); }
+      let added = 0;
+      tp.items.forEach(function (txt) { if (!cl.items.some(function (i) { return i.text.toLowerCase() === txt.toLowerCase(); })) { cl.items.push({ id: uid(), text: txt, done: false, qty: 1 }); added++; } });
+      scheduleSave(); closeModal(); render();
+      toast(added ? 'Добавлено пунктов: ' + added : 'Все пункты уже есть в списке');
+    }
+  };
+  const forms = {
+    checklist: function (form) {
+      const t = currentTrip(); if (!t) return;
+      const name = String(form.elements.name.value || '').trim();
+      if (!name) { toast('Укажите название списка'); form.elements.name.focus(); return; }
+      // Форма одна на создание и переименование: у окна переименования есть id списка.
+      const existing = t.checklists.find(function (x) { return x.id === form.dataset.id; });
+      if (form.dataset.id && !existing) { closeModal(); return; }
+      if (existing) {
+        existing.name = name;
+        refreshChecklist(t, existing);
+      } else {
+        t.checklists.push({ id: uid(), name: name, items: [] });
+        render();
+      }
+      scheduleSave(); closeModal();
+    },
+    'add-item': function (form) {
+      const t = currentTrip(); if (!t) return;
+      const cl = t.checklists.find(function (x) { return x.id === form.dataset.cl; }); if (!cl) return;
+      const text = String(form.elements.text.value || '').trim();
+      if (!text) { toast('Введите текст пункта'); form.elements.text.focus(); return; }
+      cl.items.push({ id: uid(), text: text, done: false, qty: form.elements.qty.valueAsNumber });
+      form.reset();
+      scheduleSave(); refreshChecklist(t, cl);
+      const inp = $('[data-cl="' + cl.id + '"] input[name=text]');
+      if (inp) inp.focus();
+    }
+  };
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target.matches('[data-change="qty"]')) {
+      e.preventDefault();
+      e.target.blur();
+    }
+  });
+
+  const changes = {
+    qty: function (el) { changeQty(el, 0); },
+    'toggle-item': function (el) {
+      const t = currentTrip();
+      if (!t) return;
+      const cl = t.checklists.find(function (x) { return x.id === el.dataset.cl; });
+      const it = cl && cl.items.find(function (x) { return x.id === el.dataset.id; });
+      if (it) {
+        it.done = el.checked;
+        updatePackingProgress(t, cl, el.closest('li'));
+      }
+    }
+  };
+  return { render: renderPacking, normalize: normalizeChecklist, progress: packingProgress, percent: packingPercent, stat: packingStat, forms, changes, actions };
+})();
+</script>

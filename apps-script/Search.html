@@ -1,0 +1,143 @@
+<script>
+'use strict';
+const Search = (function () {
+  /* ---------- Геокодирование: Photon для подсказок при вводе, Nominatim для явного поиска ---------- */
+  // Nominatim просит кэшировать ответы и присылать не больше запроса в секунду, а автодополнение по вводу
+  // ему запрещено политикой. Поэтому при вводе ищет Photon, а Enter или кнопка «Найти» — точный поиск в Nominatim.
+  const geoCache = new Map();
+  function memo(key, fetcher) {
+    if (geoCache.has(key)) return Promise.resolve(geoCache.get(key));
+    return fetcher().then(function (res) {
+      if (res && (!Array.isArray(res) || res.length)) geoCache.set(key, res);
+      return res;
+    });
+  }
+  function addrFromProps(p) {
+    const parts = [];
+    if (p.street) parts.push(p.street + (p.housenumber ? ' ' + p.housenumber : ''));
+    const city = p.city || p.town || p.village || p.county || '';
+    if (city) parts.push(city);
+    if (p.state && p.state !== city) parts.push(p.state);
+    if (p.country) parts.push(p.country);
+    return parts.join(', ');
+  }
+  let lastNominatimRequest = 0;
+  async function fetchNominatim(path, signal) {
+    // Общий интервал для поиска и определения адреса по точке на карте.
+    while (Date.now() - lastNominatimRequest < 1000) {
+      await new Promise(function (resolve) { setTimeout(resolve, 1000 - (Date.now() - lastNominatimRequest)); });
+    }
+    if (signal && signal.aborted) return null;
+    lastNominatimRequest = Date.now();
+    const r = await fetch('https://nominatim.openstreetmap.org/' + path, { signal: signal, referrerPolicy: 'origin' });
+    if (!r.ok) throw new Error(r.status);
+    return r.json();
+  }
+  async function geocode(q, signal) {
+    const query = String(q || '').trim();
+    if (query.length < 2) return [];
+    const results = await memo('n:' + query, function () { return nominatim(query, signal); });
+    return results.length || (signal && signal.aborted) ? results : photon(query, signal);
+  }
+  async function nominatim(q, signal) {
+    try {
+      const j = await fetchNominatim('search?format=jsonv2&limit=6&accept-language=ru&q=' + encodeURIComponent(q), signal);
+      if (!j) return [];
+      return j.map(function (x) {
+        const parts = String(x.display_name || '').split(',').map(function (s) { return s.trim(); });
+        return { name: parts[0] || '', address: parts.slice(0, 4).join(', '), lat: Number(x.lat), lng: Number(x.lon) };
+      });
+    } catch (e) { return []; }
+  }
+  function photon(q, signal) {
+    return memo('p:' + q, async function () {
+      try {
+        const r = await fetch('https://photon.komoot.io/api/?q=' + encodeURIComponent(q) + '&limit=6', { signal: signal });
+        if (!r.ok) throw new Error(r.status);
+        const j = await r.json();
+        return (j.features || []).map(function (f) {
+          return { name: f.properties.name || '', address: addrFromProps(f.properties), lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] };
+        });
+      } catch (e) { return []; }
+    });
+  }
+  function reverse(lat, lng) {
+    return memo('r:' + lat.toFixed(5) + ',' + lng.toFixed(5), async function () {
+      try {
+        const j = await fetchNominatim('reverse?format=jsonv2&accept-language=ru&lat=' + lat + '&lon=' + lng);
+        if (!j || !j.lat) return null;
+        const parts = String(j.display_name || '').split(',').map(function (s) { return s.trim(); });
+        return { name: (j.address && (j.address.attraction || j.address.hotel || j.address.restaurant || j.address.road || j.address.building)) || parts[0] || '', address: parts.slice(0, 4).join(', '), lat: lat, lng: lng };
+      } catch (e) { return null; }
+    });
+  }
+
+  function searchBoxHtml(id, placeholder) {
+    return '<div class="search-box">' + icon('search', 16) + '<input class="input" id="' + id + '" placeholder="' + esc(placeholder) + '" autocomplete="off">' +
+      '<button type="button" class="search-go" data-action="search-run" data-src="' + id + '">Найти</button></div><div class="results" id="' + id + '-results"></div>';
+  }
+
+  const EXACT_HINT = 'Нажмите «Найти» или Enter — сделаем точный поиск';
+  function wireSearch(inputId, destination, onPick) {
+    const inp = $('#' + inputId), box = $('#' + inputId + '-results');
+    if (!inp) return;
+    let timer, pending;
+    const show = function (res, vague) {
+      box._results = res;
+      const hint = '<div class="empty">' + (res.length ? 'Точного совпадения нет. ' : 'Ничего не найдено. ') + EXACT_HINT + '</div>';
+      box.innerHTML = (vague ? hint : '') + (res.length ? res.map(function (r, i) {
+        return '<button type="button" data-action="search-pick" data-src="' + inputId + '" data-idx="' + i + '"><div class="r-name">' + esc(r.name || r.address) + '</div><div class="r-addr">' + esc(r.address) + '</div></button>';
+      }).join('') : (vague ? '' : '<div class="empty">Ничего не найдено — заполните поля вручную</div>'));
+    };
+    // Подсказка Photon осмысленна, если название или адрес результата содержит слово запроса. Русские названия
+    // зарубежных мест Photon часто не находит и предлагает случайное — тогда подсказываем точный поиск.
+    const isVague = function (query, res) {
+      const words = query.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) || [];
+      return words.length > 0 && !res.some(function (r) {
+        const hay = String(r.name + ' ' + r.address).toLowerCase();
+        return words.some(function (w) { return hay.includes(w); });
+      });
+    };
+    const run = async function (explicit) {
+      clearTimeout(timer);
+      const q = inp.value.trim();
+      if (q.length < 2 || pending || !box.isConnected) return;
+      const query = q + (destination ? ', ' + destination : '');
+      pending = new AbortController();
+      const signal = pending.signal;
+      box.innerHTML = '<div class="empty">Ищем…</div>';
+      const res = explicit ? await geocode(query, signal) : await photon(query, signal);
+      if (signal.aborted || !box.isConnected) return;
+      pending = null;
+      show(res, !explicit && isVague(query, res));
+    };
+    inp.addEventListener('input', function () {
+      clearTimeout(timer);
+      if (pending) { pending.abort(); pending = null; }
+      box.innerHTML = '';
+      if (inp.value.trim().length >= 2) timer = setTimeout(function () { run(false); }, 450);
+    });
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); run(true); } });
+    box._onPick = onPick;
+    box._input = inp;
+    box._run = function () { run(true); };
+  }
+
+  const actions = {
+    'search-pick': function (el) {
+      const box = $('#' + el.dataset.src + '-results');
+      if (!box || !box._results) return;
+      const r = box._results[Number(el.dataset.idx)];
+      if (!r) return;
+      box.innerHTML = '';
+      if (box._input) box._input.value = '';
+      const form = box.closest('form');
+      if (form) form.dataset.dirty = '1';
+      if (box._onPick) box._onPick(r);
+    },
+    'search-run': function (el) { const box = $('#' + el.dataset.src + '-results'); if (box && box._run) box._run(); }
+  };
+
+  return { box: searchBoxHtml, wire: wireSearch, geocode, reverse, actions };
+})();
+</script>

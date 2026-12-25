@@ -1,0 +1,205 @@
+<script>
+'use strict';
+
+/* ---------- Верхняя панель ---------- */
+function menuHtml() {
+  const t = currentTrip();
+  const sheetUrl = safeUrl(meta.sheetUrl);
+  return '<div class="menu" id="menu" hidden>' +
+    '<button data-action="export-json">' + icon('download', 16) + ' Экспорт JSON</button>' +
+    '<button data-action="import-json">' + icon('upload', 16) + ' Импорт JSON</button>' +
+    (sheetUrl ? '<a href="' + esc(sheetUrl) + '" target="_blank" rel="noopener">' + icon('globe', 16) + ' Открыть таблицу данных</a>' : '') +
+    (meta.serviceUrl ? '<button data-action="copy-link">' + icon('link', 16) + ' Скопировать ссылку на приложение</button>' : '') +
+    (t ? '<div class="sep"></div><button data-action="print-trip">' + icon('note', 16) + ' Печать маршрута</button><button data-action="duplicate-trip">' + icon('copy', 16) + ' Дублировать поездку</button>' : '') +
+    '</div>';
+}
+function renderTopbar() {
+  const t = currentTrip();
+  $('#topbar').innerHTML =
+    (t ? '<button class="btn ghost icon" data-action="go-home" aria-label="Назад">' + icon('chevron-left', 22) + '</button>' : '') +
+    '<a class="brand" href="#/">' + icon('compass', 22) + ' Tripper</a>' +
+    '<div class="crumb">' + (t ? esc(t.name) : '') + '</div>' +
+    '<div class="save-status ' + saveState + '" id="save-status"><span class="dot"></span><span>' + esc(saveText) + '</span></div>' +
+    '<div class="menu-wrap"><button class="btn ghost icon" data-action="toggle-menu" aria-label="Меню">' + icon('more', 20) + '</button>' + menuHtml() + '</div>';
+}
+
+/* ---------- Маршрутизация ---------- */
+function parseHash() {
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  if (parts[0] === 'trip' && parts[1]) return { view: 'trip', tripId: parts[1], tab: parts[2] || 'itinerary' };
+  return { view: 'home', tripId: null, tab: 'itinerary' };
+}
+function go(path) {
+  const h = '#' + path;
+  if (location.hash === h) { applyRoute(); } else { location.hash = h; }
+}
+function applyRoute() {
+  const r = parseHash();
+  if (r.tripId !== route.tripId) { ui.mapDay = 'all'; ui.mapAdd = false; ui.focus = null; ui.focusBooking = null; }
+  route.view = r.view; route.tripId = r.tripId; route.tab = r.tab;
+  if (route.view === 'trip' && !currentTrip()) { route.view = 'home'; route.tripId = null; }
+  if (route.view !== 'trip') { ui.focus = null; ui.focusBooking = null; }
+  renderTopbar();
+  render();
+  window.scrollTo(0, 0);
+}
+
+/* ---------- Отрисовка ---------- */
+const tabs = [
+  ['itinerary', 'Маршрут', 'route', Itinerary],
+  ['map', 'Карта', 'map', MapView],
+  ['budget', 'Бюджет', 'wallet', Budget],
+  ['packing', 'Сборы', 'backpack', Packing],
+  ['bookings', 'Брони<span class="hide-sm">рования</span>', 'ticket', Bookings],
+  ['notes', 'Заметки', 'note', Notes]
+];
+const views = Object.fromEntries(tabs.map(function (tab) { return [tab[0], tab[3]]; }));
+
+function render() {
+  MapView.destroy();
+  const app = $('#app');
+  const t = currentTrip();
+  if (route.view === 'home' || !t) { app.innerHTML = Trips.home(); return; }
+  const tab = Object.hasOwn(views, route.tab) ? route.tab : 'itinerary';
+  app.innerHTML = '<div class="container ' + (tab === 'map' ? 'wide map-page' : '') + '">' + Trips.hero(t, tab === 'map') +
+    '<div class="layout"><nav class="side">' + tabs.map(function (x) {
+      return '<a href="#/trip/' + t.id + '/' + x[0] + '" class="' + (tab === x[0] ? 'active' : '') + '">' + icon(x[2], 20) + '<span>' + x[1] + '</span></a>';
+    }).join('') + '</nav><main>' + views[tab].render(t) + '</main></div></div>';
+  if (views[tab].mount) views[tab].mount(t, app);
+}
+
+/* ---------- Действия ---------- */
+const actions = {
+  'retry-load': function () { location.reload(); },
+  'reset-state': function () {
+    confirmDialog('Начать заново?', 'Сохранённые данные будут заменены пустым списком поездок. Это действие нельзя отменить.', 'Заменить данные', function () {
+      startApp({ version: 1, trips: [] }, true);
+    });
+  },
+  'go-home': function () { go('/'); },
+  'close-modal': function () { closeModal(); },
+  'close-modal-bg': function (el, e) { if (e.target === el) requestClose(); },
+  'dismiss-overlay': function () { $('#confirm-root').innerHTML = ''; overlayConfirm = null; },
+  'dismiss-overlay-yes': function () { const cb = overlayConfirm; $('#confirm-root').innerHTML = ''; overlayConfirm = null; if (cb) cb(); },
+  'confirm-yes': function () { const cb = pendingConfirm; pendingConfirm = null; closeModal(); if (cb) cb(); },
+  'toggle-menu': function () { const m = $('#menu'); if (m) m.hidden = !m.hidden; },
+  'export-json': function () { downloadJson('tripper-' + toISO(new Date()) + '.json', state); },
+  'import-json': function () { $('#import-file').click(); },
+  'print-trip': function () {
+    const t = currentTrip(); if (!t) return;
+    const m = $('#menu'); if (m) m.hidden = true;
+    const printIt = function () { setTimeout(function () { window.print(); }, 300); };
+    if (route.tab !== 'itinerary') { ui.mapDay = 'all'; go('/trip/' + t.id + '/itinerary'); }
+    printIt();
+  },
+  'copy-link': function () {
+    copyText(meta.serviceUrl).then(function () { toast('Ссылка скопирована'); }, function () { openModal('Ссылка на приложение', '<p class="small">Скопируйте вручную:</p><input class="input" readonly value="' + esc(meta.serviceUrl) + '" onfocus="this.select()">'); });
+  }
+};
+for (const section of [Trips, Search, ...Object.values(views)]) {
+  Object.assign(actions, section.actions);
+}
+const forms = {
+  trip: Trips.submit,
+  place: Itinerary.submit,
+  expense: Budget.submit,
+  booking: Bookings.submit,
+  ...Packing.forms
+};
+const changes = { ...Packing.changes, 'map-day-filter': MapView.filter };
+
+/* ---------- Глобальные обработчики ---------- */
+document.addEventListener('click', function (e) {
+  const link = e.target.closest('a[href^="#/"]');
+  if (link) { e.preventDefault(); go(link.getAttribute('href').slice(1)); return; }
+  if (!e.target.closest('.menu-wrap')) { const m = $('#menu'); if (m && !m.hidden) m.hidden = true; }
+  const el = e.target.closest('[data-action]');
+  if (!el || el.disabled || (el.dataset.action === 'close-modal-bg' && el !== e.target)) return;
+  const fn = Object.hasOwn(actions, el.dataset.action) && actions[el.dataset.action];
+  if (fn) { e.preventDefault(); fn(el, e); }
+}, true);
+document.addEventListener('submit', function (e) {
+  const f = e.target.closest('[data-form]');
+  if (!f) return;
+  e.preventDefault();
+  const fn = Object.hasOwn(forms, f.dataset.form) && forms[f.dataset.form];
+  if (fn) fn(f);
+}, true);
+document.addEventListener('change', function (e) {
+  const el = e.target.closest('[data-change]');
+  if (!el) return;
+  const fn = Object.hasOwn(changes, el.dataset.change) && changes[el.dataset.change];
+  if (fn) fn(el);
+}, true);
+document.addEventListener('input', function (e) {
+  const form = e.target.closest('#modal-root form[data-form]');
+  if (form) form.dataset.dirty = '1';
+  const el = e.target.closest('[data-input]');
+  if (el) Notes.input(el);
+}, true);
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Escape') return;
+  if ($('#confirm-root').children.length) { $('#confirm-root').innerHTML = ''; overlayConfirm = null; return; }
+  if ($('.modal')) requestClose();
+  const menu = $('#menu');
+  if (menu && !menu.hidden) {
+    menu.hidden = true;
+    $('[data-action="toggle-menu"]').focus();
+  }
+});
+$('#import-file').addEventListener('change', function (e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function () {
+    try {
+      const data = normalize(JSON.parse(String(reader.result)));
+      const replace = function () {
+        // Отменить импорт иначе нельзя: прежние поездки перед заменой уходят в файл резервной копии.
+        let backup = false;
+        if (state.trips.length) {
+          try { downloadJson('tripper-backup-' + toISO(new Date()) + '.json', state); backup = true; } catch (err) { /* скачать не дали — импорт не срываем */ }
+        }
+        state = data;
+        ui.mapDay = 'all';
+        scheduleSave(); go('/');
+        toast('Импортировано поездок: ' + state.trips.length);
+        if (backup) toast('Прежние поездки сохранены в файле резервной копии');
+      };
+      if (state.trips.length) {
+        confirmDialog('Импорт поездок', 'Все текущие поездки (' + state.trips.length + ') будут заменены. Поездок в файле — ' + data.trips.length + '. Продолжить?', 'Заменить', replace);
+      } else replace();
+    } catch (err) { toast('Файл не похож на экспорт Tripper'); }
+  };
+  reader.onerror = function () { toast('Не удалось прочитать файл'); };
+  reader.readAsText(file);
+  e.target.value = '';
+});
+
+/* ---------- Запуск ---------- */
+function startApp(data, persist) {
+  state = normalize(data);
+  applyRoute();
+  window.addEventListener('hashchange', applyRoute);
+  if (persist) scheduleSave();
+}
+async function boot() {
+  try {
+    const data = await Store.load();
+    if (!data || typeof data !== 'object') throw new Error('Некорректный ответ хранилища');
+    meta = data.meta || {};
+    if (data.error) throw new Error(data.error);
+    const firstRun = data.state === null;
+    startApp(firstRun ? sampleState() : data.state, firstRun);
+    if (firstRun) toast('Это пример поездки — удалите его и создайте свой');
+  } catch (err) {
+    const message = err && err.message || String(err);
+    $('#topbar').textContent = 'Tripper';
+    $('#app').innerHTML = '<div class="container"><div class="card empty" role="alert">Не удалось загрузить данные. ' + esc(message) +
+      '<br><br><button class="btn" data-action="retry-load">Повторить</button> ' +
+      (message === CORRUPT_STATE ? '<button class="btn secondary" data-action="reset-state">Начать заново</button>' : '') + '</div></div>';
+    toast(message);
+  }
+}
+boot();
+</script>
