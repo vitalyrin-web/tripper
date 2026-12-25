@@ -1,6 +1,7 @@
 <script>
 'use strict';
 const Trips = (function () {
+  const formBase = new WeakMap();
   /* ---------- Главная ---------- */
   // Предстоящие поездки — от ближайшей к дальней, за ними прошедшие — от недавних к давним, в конце без дат.
   function compareTrips(a, b) {
@@ -23,20 +24,22 @@ const Trips = (function () {
   function tripCard(t) {
     const days = dayCount(t), places = (t.places || []).length, s = Budget.totals(t), packed = Packing.progress(t);
     const spent = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
+    const author = t.updatedBy ? '<div class="trip-author">' + Sync.authorTag(t, 'Последняя правка') + '</div>' : '';
     return '<div class="trip-card" data-action="open-trip" data-id="' + t.id + '">' +
       '<div class="cover" data-color="' + esc(t.color) + '" style="background:' + gradient(t.color) + '"><span class="cover-emoji">' + esc(t.emoji) + '</span><span class="days-badge">' + dayLabel(days) + '</span></div>' +
       '<div class="body"><h3>' + esc(t.name) + '</h3><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Направление не указано') + '</div>' +
       '<div class="trip-meta"><span>' + icon('calendar', 14) + ' ' + fmtRange(t.start, t.end) + '</span><span>' + icon('map', 14) + ' ' + places + ' ' + plural(places, 'место', 'места', 'мест') + '</span><span>' + icon('wallet', 14) + ' ' + fmtMoney(spent, t.currency) + '</span>' +
-      (packed.total ? '<span>' + icon('check', 14) + ' ' + Packing.percent(packed) + '</span>' : '') + '</div></div></div>';
+      (packed.total ? '<span>' + icon('check', 14) + ' ' + Packing.percent(packed) + '</span>' : '') + '</div>' + author + '</div></div>';
   }
   function tripHero(t, compact) {
     const days = dayCount(t), places = (t.places || []).length, s = Budget.totals(t), packed = Packing.progress(t);
     const spent = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
+    const lastEdit = !compact && t.updatedBy ? '<div class="trip-last-edit">' + Sync.authorTag(t, 'Последняя правка') + '</div>' : '';
     return '<div class="trip-hero' + (compact ? ' compact' : '') + '"><div class="cover" data-color="' + esc(t.color) + '" style="background:' + gradient(t.color) + '"><span class="cover-emoji">' + esc(t.emoji) + '</span></div><div class="info">' +
       '<div><h1>' + esc(t.name) + '</h1><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Без города') + ' · ' + fmtRange(t.start, t.end) + '</div></div>' +
       '<div class="stats"><span class="stat">' + icon('calendar', 14) + ' ' + dayLabel(days) + (days > MAX_DAYS ? ' · В маршруте показаны первые ' + MAX_DAYS + ' дней' : '') + '</span><span class="stat">' + icon('map', 14) + ' ' + places + ' ' + plural(places, 'место', 'места', 'мест') + '</span><span class="stat">' + icon('wallet', 14) + ' ' + fmtMoney(spent, t.currency) + '</span>' +
-      (packed.total ? Packing.stat(packed) : '') + '</div>' +
-      '<div class="hero-acts"><button class="btn secondary sm" data-action="edit-trip">' + icon('settings', 14) + ' <span class="hide-sm">Настройки</span></button><button class="btn secondary sm icon" data-action="delete-trip" aria-label="Удалить поездку">' + icon('trash', 14) + '</button></div>' +
+      (packed.total ? Packing.stat(packed) : '') + '</div>' + lastEdit +
+      '<div class="hero-acts"><button class="btn secondary sm" data-action="trip-activity" data-trip="' + esc(t.id) + '" title="Последние правки и участники онлайн">' + icon('users', 14) + ' <span class="hide-sm">Правки</span></button><button class="btn secondary sm" data-action="edit-trip">' + icon('settings', 14) + ' <span class="hide-sm">Настройки</span></button><button class="btn secondary sm icon" data-action="delete-trip" aria-label="Удалить поездку">' + icon('trash', 14) + '</button></div>' +
       '</div></div>';
   }
 
@@ -54,6 +57,13 @@ const Trips = (function () {
       '<div class="field"><label>Эмодзи</label><div class="emojis">' + EMOJIS.map(function (e) { return '<button type="button" class="emoji ' + (t.emoji === e ? 'sel' : '') + '" data-action="pick-emoji" data-emoji="' + e + '">' + e + '</button>'; }).join('') + '</div></div></div>' +
       '<input type="hidden" name="color" value="' + esc(t.color) + '"><input type="hidden" name="emoji" value="' + esc(t.emoji) + '">' +
       '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (isNew ? 'Создать' : 'Сохранить') + '</button></div></form>');
+    const f = $('#modal-root form[data-form="trip"]');
+    if (f && !isNew) {
+      formBase.set(f, {
+        name: t.name, destination: t.destination, start: t.start || '', end: t.end || '',
+        currency: t.currency, budget: t.budget, color: t.color, emoji: t.emoji
+      });
+    }
   }
   function submitTrip(form) {
     const fd = new FormData(form);
@@ -74,9 +84,17 @@ const Trips = (function () {
     t.places.forEach(function (p) {
       if (p.day != null && p.day >= days) { p.day = null; moved++; }
     });
-    Object.assign(t, { name: name, destination: String(fd.get('destination') || '').trim(), start: start, end: end, currency: String(fd.get('currency') || 'RUB'), budget: fd.get('budget') ? Number(fd.get('budget')) : null, color: fd.get('color') || TRIP_COLORS[0], emoji: fd.get('emoji') || '🧳' });
+    const patch = { name: name, destination: String(fd.get('destination') || '').trim(), start: start, end: end, currency: String(fd.get('currency') || 'RUB'), budget: fd.get('budget') ? Number(fd.get('budget')) : null, color: fd.get('color') || TRIP_COLORS[0], emoji: fd.get('emoji') || '🧳' };
+    const baseFields = formBase.get(form) || null;
+    Object.assign(t, patch);
     if (t.destination !== prevDest) t.center = null;
-    if (isNew) state.trips.push(t);
+    Sync.stamp(t);
+    if (isNew) {
+      state.trips.push(t);
+      Sync.recordOp({ kind: 'trip.create', tripId: t.id, targetId: t.id, trip: JSON.parse(JSON.stringify(t)), summary: 'создана поездка «' + t.name + '»' });
+    } else {
+      Sync.recordOp({ kind: 'trip.update', tripId: t.id, targetId: t.id, patch: patch, baseFields: baseFields, summary: 'обновлены настройки поездки' });
+    }
     scheduleSave(); closeModal();
     if (isNew) go('/trip/' + t.id + '/itinerary'); else { renderTopbar(); render(); }
     if (moved) toast('Сохранено. В «Идеи» перенесено ' + moved + ' ' + plural(moved, 'место', 'места', 'мест'));
@@ -91,6 +109,7 @@ const Trips = (function () {
       const t = currentTrip(); if (!t) return;
       deleteWithConfirm('Удалить поездку «' + t.name + '» со всеми местами, расходами и списками?', function () {
         state.trips = state.trips.filter(function (x) { return x.id !== t.id; });
+        Sync.recordOp({ kind: 'trip.delete', tripId: t.id, targetId: t.id, summary: 'удалена поездка «' + t.name + '»' });
         scheduleSave(); go('/');
         toast('Поездка удалена');
       });
@@ -99,9 +118,23 @@ const Trips = (function () {
       const t = currentTrip(); if (!t) return;
       const copy = JSON.parse(JSON.stringify(t));
       copy.id = uid(); copy.name = t.name + ' (копия)';
-      ['places', 'expenses', 'checklists', 'bookings', 'notes'].forEach(function (k) { (copy[k] || []).forEach(function (x) { x.id = uid(); }); });
-      (copy.checklists || []).forEach(function (c) { (c.items || []).forEach(function (i) { i.id = uid(); }); });
-      state.trips.push(copy); scheduleSave(); closeModal();
+      delete copy.createdBy; delete copy.updatedBy; delete copy.updatedAt;
+      ['places', 'expenses', 'checklists', 'bookings', 'notes'].forEach(function (k) {
+        (copy[k] || []).forEach(function (x) {
+          x.id = uid();
+          delete x.createdBy; delete x.updatedBy; delete x.updatedAt;
+        });
+      });
+      (copy.checklists || []).forEach(function (c) {
+        (c.items || []).forEach(function (i) {
+          i.id = uid();
+          delete i.createdBy; delete i.updatedBy; delete i.updatedAt;
+        });
+      });
+      Sync.stamp(copy);
+      state.trips.push(copy);
+      Sync.recordOp({ kind: 'trip.duplicate', tripId: copy.id, targetId: copy.id, trip: JSON.parse(JSON.stringify(copy)), summary: 'продублирована поездка «' + t.name + '»' });
+      scheduleSave(); closeModal();
       go('/trip/' + copy.id + '/itinerary'); toast('Поездка продублирована');
     },
     'pick-color': function (el) { const f = el.closest('form'); f.elements.color.value = el.dataset.color; f.dataset.dirty = '1'; $$('.swatch', f).forEach(function (s) { s.classList.toggle('sel', s === el); }); },

@@ -15,12 +15,93 @@ function menuHtml() {
 }
 function renderTopbar() {
   const t = currentTrip();
+  const pHtml = Sync.presenceHtml();
   $('#topbar').innerHTML =
     (t ? '<button class="btn ghost icon" data-action="go-home" aria-label="Назад">' + icon('chevron-left', 22) + '</button>' : '') +
     '<a class="brand" href="#/">' + icon('compass', 22) + ' Tripper</a>' +
     '<div class="crumb">' + (t ? esc(t.name) : '') + '</div>' +
     '<div class="save-status ' + saveState + '" id="save-status"><span class="dot"></span><span>' + esc(saveText) + '</span></div>' +
+    '<div class="presence-bar" id="presence-bar">' + pHtml + '</div>' +
     '<div class="menu-wrap"><button class="btn ghost icon" data-action="toggle-menu" aria-label="Меню">' + icon('more', 20) + '</button>' + menuHtml() + '</div>';
+  const bar = $('#presence-bar');
+  if (bar) bar._lastHtml = pHtml;
+}
+
+/* ---------- Профиль, онлайн-участники и история правок ---------- */
+function openProfileModal() {
+  const me = Sync.actor();
+  openModal('Ваш профиль участника',
+    '<form data-form="profile">' +
+    '<div class="field"><label>Ваше имя *</label><input class="input" name="name" required maxlength="40" value="' + esc(me.name) + '" placeholder="Например: Анна"></div>' +
+    '<div class="field"><label>Цвет аватарки</label><div class="swatches">' +
+    Sync.ACTOR_COLORS.map(function (c) {
+      return '<button type="button" class="swatch ' + (me.color === c ? 'sel' : '') + '" data-action="pick-actor-color" data-color="' + c + '" style="background:' + c + '" aria-label="Цвет"></button>';
+    }).join('') +
+    '</div></div>' +
+    '<input type="hidden" name="color" value="' + esc(me.color) + '">' +
+    '<p class="muted small" style="margin-top:8px">Имя и цвет видны другим участникам в списке онлайн и в подписях последних правок.</p>' +
+    '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">Сохранить</button></div></form>');
+  const inp = $('#modal-root input[name=name]');
+  if (inp) inp.select();
+}
+function submitProfile(form) {
+  const fd = new FormData(form);
+  const name = String(fd.get('name') || '').trim().slice(0, 40);
+  if (!name) { toast('Укажите ваше имя'); return; }
+  const color = String(fd.get('color') || Sync.actor().color);
+  Sync.saveActor({ id: Sync.actor().id, name: name, color: color, role: Sync.accessRole() });
+  if (GAS) {
+    Sync.updateSelfPresence();
+    if (!polling) pollNow().finally(function () { schedulePoll(false); });
+    else schedulePoll(true);
+  } else {
+    Sync.mergeLocalPresence();
+    broadcastLocal({ type: 'presence', sender: tabChannelId });
+  }
+  closeModal();
+  Sync.renderPresence();
+  render();
+  toast('Профиль обновлён');
+}
+
+function openPresenceModal() {
+  const me = Sync.actor();
+  const users = Sync.onlineUsers();
+  const rows = users.map(function (u) {
+    const isMe = u.id === me.id;
+    const trip = u.tripId ? state.trips.find(function (t) { return t.id === u.tripId; }) : null;
+    const where = trip
+      ? esc(trip.name) + ' · ' + esc(Sync.TAB_LABELS[u.tab] || 'Поездка')
+      : 'Список поездок';
+    const jump = trip && !isMe
+      ? '<button type="button" class="btn secondary sm" data-action="jump-user" data-trip="' + esc(trip.id) + '" data-tab="' + esc(u.tab) + '">Открыть</button>'
+      : '<span class="muted small">' + (isMe ? 'Вы' : '') + '</span>';
+    return '<div class="presence-row">' +
+      '<span class="avatar static" style="background:' + esc(u.color) + '">' + esc(Sync.initials(u.name)) + '</span>' +
+      '<div class="main"><div class="name">' + esc(u.name) + (isMe ? ' <span class="muted small">(вы)</span>' : '') + '</div>' +
+      '<div class="muted small">' + where + '</div></div>' + jump + '</div>';
+  }).join('');
+  openModal('Сейчас онлайн (' + users.length + ')',
+    '<div class="presence-list">' + (rows || '<p class="muted small">Пока никого нет онлайн.</p>') + '</div>' +
+    '<div class="m-foot"><button type="button" class="btn secondary" data-action="edit-profile">Изменить моё имя</button><button type="button" class="btn" data-action="close-modal">Закрыть</button></div>');
+}
+
+function openActivityModal(tripId) {
+  const t = tripId ? state.trips.find(function (x) { return x.id === tripId; }) : null;
+  const items = Sync.getActivity(tripId);
+  const listHtml = items.length
+    ? '<div class="activity-list">' + items.map(function (a) {
+      const who = Sync.normalizeActor(a.actor) || { name: 'Участник', color: '#3f52e3' };
+      return '<div class="activity-row">' +
+        '<span class="author-dot lg" style="background:' + esc(who.color) + '"></span>' +
+        '<div class="main"><div><strong>' + esc(who.name) + '</strong>' +
+        (a.summary ? ' · ' + esc(a.summary) : '') + '</div>' +
+        '<div class="muted small">' + esc(Sync.fmtRelTime(a.at) || 'только что') + '</div></div></div>';
+    }).join('') + '</div>'
+    : '<p class="muted small">В этой сессии правок пока не было. Все новые изменения участников появятся здесь.</p>';
+  openModal(t ? 'Последние правки · ' + t.name : 'Последние правки',
+    listHtml +
+    '<div class="m-foot"><button type="button" class="btn secondary" data-action="open-presence">Кто онлайн (' + Sync.onlineUsers().length + ')</button><button type="button" class="btn" data-action="close-modal">Закрыть</button></div>');
 }
 
 /* ---------- Маршрутизация ---------- */
@@ -29,11 +110,14 @@ function parseHash() {
   if (parts[0] === 'trip' && parts[1]) return { view: 'trip', tripId: parts[1], tab: parts[2] || 'itinerary' };
   return { view: 'home', tripId: null, tab: 'itinerary' };
 }
+window.addEventListener('hashchange', applyRoute);
+
 function go(path) {
   const h = '#' + path;
   if (location.hash === h) { applyRoute(); } else { location.hash = h; }
 }
 function applyRoute() {
+  const prevTrip = route.tripId, prevTab = route.tab, prevView = route.view;
   const r = parseHash();
   if (r.tripId !== route.tripId) { ui.mapDay = 'all'; ui.mapAdd = false; ui.focus = null; ui.focusBooking = null; }
   route.view = r.view; route.tripId = r.tripId; route.tab = r.tab;
@@ -42,9 +126,17 @@ function applyRoute() {
   renderTopbar();
   render();
   window.scrollTo(0, 0);
+  if (prevView !== route.view || prevTrip !== route.tripId || prevTab !== route.tab) {
+    if (GAS) {
+      // Сообщаем серверу новую вкладку при ближайшем опросе.
+    } else {
+      Sync.mergeLocalPresence();
+      broadcastLocal({ type: 'presence', sender: tabChannelId });
+    }
+  }
 }
 
-/* ---------- Отрисовка ---------- */
+/* ---------- Отрисовка и бережное фоновое обновление ---------- */
 const tabs = [
   ['itinerary', 'Маршрут', 'route', Itinerary],
   ['map', 'Карта', 'map', MapView],
@@ -68,12 +160,70 @@ function render() {
   if (views[tab].mount) views[tab].mount(t, app);
 }
 
+function rerenderKeepScroll() {
+  const y = window.scrollY;
+  render();
+  window.scrollTo(0, y);
+}
+
+function applyRemoteUiUpdate(info) {
+  const t = currentTrip();
+  if (info.deletedTrip) {
+    closeModal();
+    go('/');
+    toast('Поездка удалена другим участником');
+    return;
+  }
+  if (route.view === 'trip' && t) {
+    const tab = Object.hasOwn(views, route.tab) ? route.tab : 'itinerary';
+    if (tab === 'map' && typeof MapView.refresh === 'function') {
+      MapView.refresh(t, info.touchedTabs);
+    } else if (tab === 'notes' && typeof Notes.refresh === 'function') {
+      Notes.refresh(t);
+      const hero = $('.trip-hero');
+      if (hero && info.touchedTabs.has('home')) hero.outerHTML = Trips.hero(t, false);
+    } else if (tab === 'packing' && typeof Packing.refresh === 'function') {
+      Packing.refresh(t);
+      const hero = $('.trip-hero');
+      if (hero && info.touchedTabs.has('home')) hero.outerHTML = Trips.hero(t, false);
+    } else {
+      rerenderKeepScroll();
+    }
+  } else {
+    rerenderKeepScroll();
+  }
+
+  if (info.otherOps && info.otherOps.length) {
+    const relevant = info.otherOps.filter(function (op) {
+      return route.view === 'trip' ? op.tripId === route.tripId || op.kind === 'trip.delete' : true;
+    });
+    if (relevant.length) {
+      const last = relevant[relevant.length - 1];
+      const who = last.actor && last.actor.name ? last.actor.name : 'Участник';
+      const tail = relevant.length > 1 ? ' (+' + (relevant.length - 1) + ')' : '';
+      toast(who + ' · ' + (last.summary || 'обновлено') + tail);
+    }
+  }
+}
+
+function onConflictsChanged() {
+  const t = currentTrip();
+  if (!t) return;
+  if (route.tab === 'notes' && typeof Notes.refresh === 'function') {
+    Notes.refresh(t);
+  } else if (!$('.modal')) {
+    rerenderKeepScroll();
+  }
+}
+
 /* ---------- Действия ---------- */
 const actions = {
   'retry-load': function () { location.reload(); },
   'reset-state': function () {
     confirmDialog('Начать заново?', 'Сохранённые данные будут заменены пустым списком поездок. Это действие нельзя отменить.', 'Заменить данные', function () {
-      startApp({ version: 1, trips: [] }, true);
+      state = { version: 1, trips: [] };
+      Sync.recordOp({ kind: 'state.replace', trips: [], summary: 'список поездок очищен' });
+      scheduleSave(); go('/');
     });
   },
   'go-home': function () { go('/'); },
@@ -94,12 +244,29 @@ const actions = {
   },
   'copy-link': function () {
     copyText(meta.serviceUrl).then(function () { toast('Ссылка скопирована'); }, function () { openModal('Ссылка на приложение', '<p class="small">Скопируйте вручную:</p><input class="input" readonly value="' + esc(meta.serviceUrl) + '" onfocus="this.select()">'); });
-  }
+  },
+  'edit-profile': function () { openProfileModal(); },
+  'open-presence': function () { openPresenceModal(); },
+  'trip-activity': function (el) { openActivityModal(el.dataset.trip || route.tripId); },
+  'jump-user': function (el) {
+    const tripId = el.dataset.trip, tab = el.dataset.tab || 'itinerary';
+    closeModal();
+    if (state.trips.some(function (x) { return x.id === tripId; })) go('/trip/' + tripId + '/' + tab);
+  },
+  'pick-actor-color': function (el) {
+    const f = el.closest('form');
+    f.elements.color.value = el.dataset.color;
+    f.dataset.dirty = '1';
+    $$('.swatch', f).forEach(function (s) { s.classList.toggle('sel', s === el); });
+  },
+  'conflict-mine': function (el) { Sync.resolveConflict(el.dataset.id, 'mine'); },
+  'conflict-server': function (el) { Sync.resolveConflict(el.dataset.id, 'server'); }
 };
 for (const section of [Trips, Search, ...Object.values(views)]) {
   Object.assign(actions, section.actions);
 }
 const forms = {
+  profile: submitProfile,
   trip: Trips.submit,
   place: Itinerary.submit,
   expense: Budget.submit,
@@ -162,6 +329,7 @@ $('#import-file').addEventListener('change', function (e) {
         }
         state = data;
         ui.mapDay = 'all';
+        Sync.recordOp({ kind: 'state.replace', trips: data.trips, summary: 'импортированы поездки (' + data.trips.length + ')' });
         scheduleSave(); go('/');
         toast('Импортировано поездок: ' + state.trips.length);
         if (backup) toast('Прежние поездки сохранены в файле резервной копии');
@@ -177,11 +345,19 @@ $('#import-file').addEventListener('change', function (e) {
 });
 
 /* ---------- Запуск ---------- */
-function startApp(data, persist) {
+function startApp(data, persist, initialOp) {
   state = normalize(data);
+  Sync.setOnlineUsers(Sync.onlineUsers(), false);
   applyRoute();
-  window.addEventListener('hashchange', applyRoute);
-  if (persist) scheduleSave();
+  if (persist) {
+    if (initialOp) Sync.recordOp(initialOp);
+    scheduleSave();
+  }
+  if (GAS) {
+    schedulePoll(true);
+  } else {
+    initLocalCollab();
+  }
 }
 async function boot() {
   try {
@@ -189,9 +365,22 @@ async function boot() {
     if (!data || typeof data !== 'object') throw new Error('Некорректный ответ хранилища');
     meta = data.meta || {};
     if (data.error) throw new Error(data.error);
+    if (data.user && data.user.email) Sync.applyServerUser(data.user.email);
+    if (data.access && data.access.role) Sync.setAccessRole(data.access.role);
+    if (typeof data.rev === 'number') Sync.resetRev(data.rev);
+    if (Array.isArray(data.ops)) {
+      Sync.ingestOpsToActivity(data.ops);
+      data.ops.forEach(function (o) { if (o && o.opId) Sync.rememberOpId(o.opId); });
+    }
+    if (Array.isArray(data.presence)) Sync.setOnlineUsers(data.presence, false);
     const firstRun = data.state === null;
-    startApp(firstRun ? sampleState() : data.state, firstRun);
-    if (firstRun) toast('Это пример поездки — удалите его и создайте свой');
+    if (firstRun) {
+      const sample = sampleState();
+      startApp(sample, true, { kind: 'sample.seed', trip: sample.trips[0], summary: 'добавлен пример поездки' });
+      toast('Это пример поездки — удалите его и создайте свой');
+    } else {
+      startApp(data.state, false);
+    }
   } catch (err) {
     const message = err && err.message || String(err);
     $('#topbar').textContent = 'Tripper';

@@ -106,6 +106,24 @@ const MapView = (function () {
     if (pts.length === 1) { mapObj.setView([pts[0].lat, pts[0].lng], 14); return; }
     mapObj.fitBounds(L.latLngBounds(pts.map(function (p) { return [p.lat, p.lng]; })), { padding: [56, 56], maxZoom: 15, animate: !!animate });
   }
+  function refreshMap(t) {
+    if (!mapObj || !t) { rerenderKeepScroll(); return; }
+    mapData = Itinerary.data(t);
+    const days = mapData.days;
+    if (ui.mapDay !== 'all' && !days[ui.mapDay]) ui.mapDay = 'all';
+    const sel = $('#map-day-filter');
+    if (sel) {
+      sel.innerHTML = '<option value="all">Все дни</option>' + days.map(function (iso, i) {
+        return '<option value="' + i + '">День ' + (i + 1) + '</option>';
+      }).join('');
+      sel.value = ui.mapDay;
+    }
+    const list = $('#map-list');
+    if (list) list.innerHTML = mapListHtml();
+    renderMapMarkers();
+    const hero = $('.trip-hero');
+    if (hero) hero.outerHTML = Trips.hero(t, true);
+  }
   async function initMap(t) {
     const container = $('#map');
     container.innerHTML = '<div class="map-fallback" role="status">Загружаем карту…</div>';
@@ -137,6 +155,7 @@ const MapView = (function () {
         if (!r[0] || mapObj !== map) return;
         t.center = { lat: r[0].lat, lng: r[0].lng };
         mapObj.setView([r[0].lat, r[0].lng], 11);
+        Sync.recordOp({ kind: 'trip.setCenter', tripId: t.id, center: { lat: r[0].lat, lng: r[0].lng } });
         scheduleSave();
       });
     }
@@ -190,6 +209,6 @@ const MapView = (function () {
       ui.mapDay = el.value; renderMapMarkers();
       const list = $('#map-list'); if (list) list.innerHTML = mapListHtml();
   }
-  return { render: renderMap, mount: initMap, destroy: destroyMap, filter: filterDay, actions };
+  return { render: renderMap, mount: initMap, destroy: destroyMap, refresh: refreshMap, filter: filterDay, actions };
 })();
 </script>

@@ -65,9 +65,10 @@ const Packing = (function () {
     const items = cl.items || [];
     // Счётчик и полоса — по вещам, как и общий прогресс поездки.
     const { done, total } = checklistProgress(cl);
+    const author = cl.updatedBy ? '<div class="cl-author">' + Sync.authorTag(cl, 'Изменено') + '</div>' : '';
     return '<div class="card checklist" data-cl="' + cl.id + '"><div class="cl-head"><h3>' + esc(cl.name) + '</h3><span class="muted small" title="Собрано ' + done + ' из ' + total + '">' + done + '/' + total + '</span>' +
       '<button class="btn ghost sm icon" data-action="rename-checklist" data-id="' + cl.id + '" title="Переименовать список" aria-label="Переименовать список">' + icon('edit', 14) + '</button>' +
-      '<button class="btn ghost sm icon danger" data-action="delete-checklist" data-id="' + cl.id + '" aria-label="Удалить список" title="Удалить список">' + icon('trash', 14) + '</button></div>' +
+      '<button class="btn ghost sm icon danger" data-action="delete-checklist" data-id="' + cl.id + '" aria-label="Удалить список" title="Удалить список">' + icon('trash', 14) + '</button></div>' + author +
       '<div class="progress"><div style="width:' + (total ? done / total * 100 : 0) + '%"></div></div>' +
       '<ul class="cl-items">' + items.map(function (it) { return itemRow(cl, it); }).join('') + '</ul>' +
       '<form class="cl-add" data-form="add-item" data-cl="' + cl.id + '"><input class="input" name="text" placeholder="Добавить пункт" autocomplete="off">' +
@@ -92,6 +93,53 @@ const Packing = (function () {
       input.form.elements.qty.value = draftQty;
     }
     refreshPackingHeader(t);
+  }
+  function refreshPacking(t) {
+    // Бережное фоновое обновление: сохраняем все черновики полей «Добавить пункт» и фокус.
+    const drafts = [];
+    $$('.checklist[data-cl]').forEach(function (card) {
+      const text = $('input[name=text]', card);
+      const qty = $('input[name=qty]', card);
+      if (text && text.value || qty && qty.value !== '1') {
+        drafts.push({ cl: card.dataset.cl, text: text ? text.value : '', qty: qty ? qty.value : '1' });
+      }
+    });
+    const act = document.activeElement;
+    let focusInfo = null;
+    if (act && act.matches && act.matches('.checklist input[data-change="qty"], .checklist .cl-add input[name="text"], .checklist .cl-add input[name="qty"]')) {
+      const card = act.closest('.checklist');
+      if (card) {
+        focusInfo = {
+          cl: card.dataset.cl,
+          isQty: act.dataset.change === 'qty',
+          name: act.getAttribute('name'),
+          id: act.dataset.id || '',
+          start: act.selectionStart,
+          end: act.selectionEnd
+        };
+      }
+    }
+    rerenderKeepScroll();
+    drafts.forEach(function (d) {
+      const card = $('.checklist[data-cl="' + d.cl + '"]');
+      if (!card) return;
+      const text = $('input[name=text]', card);
+      const qty = $('input[name=qty]', card);
+      if (text) text.value = d.text;
+      if (qty) qty.value = d.qty;
+    });
+    if (focusInfo) {
+      const card = $('.checklist[data-cl="' + focusInfo.cl + '"]');
+      const target = card && (focusInfo.isQty
+        ? $('input[data-change="qty"][data-id="' + focusInfo.id + '"]', card)
+        : $('input[name="' + focusInfo.name + '"]', card));
+      if (target) {
+        target.focus();
+        if (typeof focusInfo.start === 'number' && target.setSelectionRange) {
+          try { target.setSelectionRange(focusInfo.start, focusInfo.end); } catch (e) { /* number inputs */ }
+        }
+      }
+    }
   }
   function refreshPackingHeader(t, updatedList, updatedProgress) {
     const stats = $('.trip-hero .stats');
@@ -141,6 +189,10 @@ const Packing = (function () {
     printed.classList.toggle('many', next > 1);
     $('[data-action="qty-dec"]', group).disabled = next === 1;
     $('[data-action="qty-inc"]', group).disabled = next === MAX_QTY;
+    Sync.stamp(it);
+    Sync.stamp(cl);
+    Sync.stamp(t);
+    Sync.recordOp({ kind: 'item.qty', tripId: t.id, checklistId: cl.id, targetId: it.id, itemId: it.id, qty: next, summary: 'количество «' + it.text + '»: ' + next });
     updatePackingProgress(t, cl, group.closest('li'));
   }
 
@@ -165,12 +217,23 @@ const Packing = (function () {
     'delete-checklist': function (el) {
       const t = currentTrip(); if (!t) return;
       const cl = t.checklists.find(function (x) { return x.id === el.dataset.id; }); if (!cl) return;
-      deleteWithConfirm('Удалить список «' + cl.name + '»?', function () { t.checklists = t.checklists.filter(function (x) { return x.id !== cl.id; }); scheduleSave(); render(); });
+      deleteWithConfirm('Удалить список «' + cl.name + '»?', function () {
+        t.checklists = t.checklists.filter(function (x) { return x.id !== cl.id; });
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'checklist.delete', tripId: t.id, targetId: cl.id, checklistId: cl.id, summary: 'удалён список «' + cl.name + '»' });
+        scheduleSave(); render();
+      });
     },
     'delete-item': function (el) {
       const t = currentTrip(); if (!t) return;
       const cl = t.checklists.find(function (x) { return x.id === el.dataset.cl; }); if (!cl) return;
+      const it = cl.items.find(function (x) { return x.id === el.dataset.id; });
       cl.items = cl.items.filter(function (x) { return x.id !== el.dataset.id; });
+      if (it) {
+        Sync.stamp(cl);
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'item.delete', tripId: t.id, checklistId: cl.id, targetId: it.id, itemId: it.id, summary: 'удалено «' + it.text + '» из сборов' });
+      }
       scheduleSave(); refreshChecklist(t, cl);
     },
     'qty-inc': function (el) { changeQty(el, 1); },
@@ -181,10 +244,30 @@ const Packing = (function () {
     },
     'apply-template': function (el) {
       const t = currentTrip(), tp = PACK_TEMPLATES[el.dataset.key]; if (!t || !tp) return;
+      const newClId = uid();
+      const itemIds = tp.items.map(function () { return uid(); });
       let cl = t.checklists.find(function (c) { return c.name === tp.name; });
-      if (!cl) { cl = { id: uid(), name: tp.name, items: [] }; t.checklists.push(cl); }
+      if (!cl) { cl = { id: newClId, name: tp.name, items: [] }; t.checklists.push(cl); }
       let added = 0;
-      tp.items.forEach(function (txt) { if (!cl.items.some(function (i) { return i.text.toLowerCase() === txt.toLowerCase(); })) { cl.items.push({ id: uid(), text: txt, done: false, qty: 1 }); added++; } });
+      tp.items.forEach(function (txt, idx) {
+        if (!cl.items.some(function (i) { return i.text.toLowerCase() === txt.toLowerCase(); })) {
+          cl.items.push({ id: itemIds[idx], text: txt, done: false, qty: 1 });
+          added++;
+        }
+      });
+      if (added) {
+        Sync.stamp(cl);
+        Sync.stamp(t);
+        Sync.recordOp({
+          kind: 'checklist.applyTemplate',
+          tripId: t.id,
+          targetId: cl.id,
+          checklistId: newClId,
+          template: { name: tp.name, items: tp.items.map(function (txt) { return { text: txt }; }) },
+          itemIds: itemIds,
+          summary: 'добавлен шаблон «' + tp.name + '»'
+        });
+      }
       scheduleSave(); closeModal(); render();
       toast(added ? 'Добавлено пунктов: ' + added : 'Все пункты уже есть в списке');
     }
@@ -198,10 +281,18 @@ const Packing = (function () {
       const existing = t.checklists.find(function (x) { return x.id === form.dataset.id; });
       if (form.dataset.id && !existing) { closeModal(); return; }
       if (existing) {
+        const baseName = existing.name;
         existing.name = name;
+        Sync.stamp(existing);
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'checklist.rename', tripId: t.id, targetId: existing.id, checklistId: existing.id, name: name, baseName: baseName, summary: 'список переименован в «' + name + '»' });
         refreshChecklist(t, existing);
       } else {
-        t.checklists.push({ id: uid(), name: name, items: [] });
+        const cl = { id: uid(), name: name, items: [] };
+        Sync.stamp(cl);
+        t.checklists.push(cl);
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'checklist.add', tripId: t.id, targetId: cl.id, checklist: JSON.parse(JSON.stringify(cl)), summary: 'создан список «' + name + '»' });
         render();
       }
       scheduleSave(); closeModal();
@@ -211,7 +302,12 @@ const Packing = (function () {
       const cl = t.checklists.find(function (x) { return x.id === form.dataset.cl; }); if (!cl) return;
       const text = String(form.elements.text.value || '').trim();
       if (!text) { toast('Введите текст пункта'); form.elements.text.focus(); return; }
-      cl.items.push({ id: uid(), text: text, done: false, qty: form.elements.qty.valueAsNumber });
+      const item = { id: uid(), text: text, done: false, qty: form.elements.qty.valueAsNumber };
+      Sync.stamp(item);
+      cl.items.push(item);
+      Sync.stamp(cl);
+      Sync.stamp(t);
+      Sync.recordOp({ kind: 'item.add', tripId: t.id, checklistId: cl.id, targetId: item.id, item: JSON.parse(JSON.stringify(item)), summary: 'в сборы добавлено «' + text + '»' });
       form.reset();
       scheduleSave(); refreshChecklist(t, cl);
       const inp = $('[data-cl="' + cl.id + '"] input[name=text]');
@@ -234,10 +330,14 @@ const Packing = (function () {
       const it = cl && cl.items.find(function (x) { return x.id === el.dataset.id; });
       if (it) {
         it.done = el.checked;
+        Sync.stamp(it);
+        Sync.stamp(cl);
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'item.toggle', tripId: t.id, checklistId: cl.id, targetId: it.id, itemId: it.id, done: it.done, summary: (it.done ? 'отмечено «' : 'снята отметка «') + it.text + '»' });
         updatePackingProgress(t, cl, el.closest('li'));
       }
     }
   };
-  return { render: renderPacking, normalize: normalizeChecklist, progress: packingProgress, percent: packingPercent, stat: packingStat, forms, changes, actions };
+  return { render: renderPacking, refresh: refreshPacking, normalize: normalizeChecklist, progress: packingProgress, percent: packingPercent, stat: packingStat, forms, changes, actions };
 })();
 </script>

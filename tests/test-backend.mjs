@@ -59,9 +59,17 @@ function outputLike() {
     setXFrameOptionsMode() { return this; }
   };
 }
+const cacheStore = new Map();
 const sandbox = {
   PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => scriptProps[k] || null, setProperty: (k, v) => { scriptProps[k] = v; } }) },
   LockService: { getScriptLock: () => ({ waitLock() { if (lock) throw new Error('already locked'); lock = this; }, releaseLock() { lock = null; } }) },
+  CacheService: {
+    getScriptCache: () => ({
+      get(k) { return cacheStore.has(k) ? cacheStore.get(k) : null; },
+      put(k, v) { cacheStore.set(k, String(v)); },
+      remove(k) { cacheStore.delete(k); }
+    })
+  },
   SpreadsheetApp: {
     flush() {
       io.push(lock ? 'flush' : 'unlocked flush');
@@ -295,3 +303,141 @@ try {
 } finally {
   sandbox.LockService.getScriptLock = getLock;
 }
+
+// 9. Collaborative editing: atomic ops, non-overlapping merge, conflicts, idempotency, fast poll & presence
+const anna = { id: 'u_anna', name: 'Анна', color: '#e23e57' };
+const boris = { id: 'u_boris', name: 'Борис', color: '#3f52e3' };
+const seedTrip = {
+  id: 't_collab', name: 'Япония', destination: 'Токио', start: '2027-04-01', end: '2027-04-03',
+  currency: 'RUB', color: '#3f52e3', emoji: '🌸', budget: 100000, center: null,
+  places: [{ id: 'p1', name: 'Сибуя', address: '', category: 'sight', day: 0, time: '10:00', lat: 35.66, lng: 139.7, cost: null, currency: 'RUB', url: '', notes: 'Старая', order: 0 }],
+  expenses: [{ id: 'e1', name: 'Отель', category: 'stay', amount: 40000, currency: 'RUB', date: '2027-04-01', paidBy: 'Анна', split: 2, note: '' }],
+  checklists: [{ id: 'c1', name: 'Документы', items: [{ id: 'i1', text: 'Паспорт', done: false, qty: 1 }] }],
+  bookings: [],
+  notes: [{ id: 'n1', title: 'План', text: 'Исходный текст' }]
+};
+const rInit = JSON.parse(sandbox.apiSaveState(JSON.stringify({ version: 1, trips: [seedTrip] })));
+check('collab: initial seed save succeeds', rInit.ok === true);
+
+// Anna adds place p2, Boris (from stale baseRev=0) simultaneously toggles checklist item and updates expense note
+const syncAnna = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [seedTrip],
+  _sync: {
+    baseRev: 0,
+    actor: anna,
+    presence: { id: anna.id, name: anna.name, color: anna.color, tripId: 't_collab', tab: 'itinerary' },
+    ops: [
+      { opId: 'op_a1', kind: 'place.add', tripId: 't_collab', day: 0, actor: anna, summary: 'добавлено место «Асакуса»', place: { id: 'p2', name: 'Асакуса', address: '', category: 'sight', day: 0, time: '14:00', lat: 35.71, lng: 139.79, cost: null, currency: 'RUB', url: '', notes: '', order: 0 } }
+    ]
+  }
+})));
+check('collab: Anna place.add increments rev and records op', syncAnna.ok && syncAnna.rev === 1 && syncAnna.appliedIds.includes('op_a1') && syncAnna.presence.some((u) => u.id === 'u_anna'), JSON.stringify(syncAnna));
+
+const syncBoris = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [seedTrip],
+  _sync: {
+    baseRev: 0,
+    actor: boris,
+    presence: { id: boris.id, name: boris.name, color: boris.color, tripId: 't_collab', tab: 'packing' },
+    ops: [
+      { opId: 'op_b1', kind: 'item.toggle', tripId: 't_collab', checklistId: 'c1', itemId: 'i1', done: true, actor: boris, summary: 'отмечено «Паспорт»' },
+      { opId: 'op_b2', kind: 'expense.update', tripId: 't_collab', expenseId: 'e1', patch: { note: 'Оплачено картой' }, baseFields: { note: '' }, actor: boris, summary: 'обновлён расход' }
+    ]
+  }
+})));
+check('collab: Boris concurrent edits succeed without overwriting Anna', syncBoris.ok && syncBoris.rev === 3 && syncBoris.remoteOps.length === 3 && syncBoris.presence.length === 2, JSON.stringify(syncBoris));
+
+const afterBoth = JSON.parse(sandbox.apiLoadState()).state.trips[0];
+check('collab: both Anna place and Boris checklist/expense changes survive',
+  afterBoth.places.some((p) => p.id === 'p2' && p.updatedBy && p.updatedBy.id === 'u_anna') &&
+  afterBoth.checklists[0].items[0].done === true &&
+  afterBoth.checklists[0].items[0].updatedBy.id === 'u_boris' &&
+  afterBoth.expenses[0].note === 'Оплачено картой');
+
+// Idempotent retry: resending op_a1 must not duplicate place p2
+const retryAnna = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [seedTrip],
+  _sync: {
+    baseRev: 1,
+    actor: anna,
+    ops: [{ opId: 'op_a1', kind: 'place.add', tripId: 't_collab', day: 0, actor: anna, place: { id: 'p2', name: 'Асакуса' } }]
+  }
+})));
+check('collab: idempotent retry does not duplicate place or bump rev',
+  retryAnna.ok && retryAnna.rev === 3 && JSON.parse(sandbox.apiLoadState()).state.trips[0].places.length === 2);
+
+// Fast poll path: when baseRev === cachedRev, CacheService answers without reading Sheets or locking
+io.length = 0;
+const pollIdle = JSON.parse(sandbox.apiPoll(JSON.stringify({ baseRev: 3, presence: { id: boris.id, name: boris.name, color: boris.color, tripId: 't_collab', tab: 'notes' } })));
+check('collab: fast poll uses cache without reading spreadsheet or locking',
+  pollIdle.ok && pollIdle.changed === false && pollIdle.rev === 3 && pollIdle.presence.length === 2 && io.length === 0, JSON.stringify({ pollIdle, io }));
+
+// Incremental poll returns ops since baseRev
+io.length = 0;
+const pollDelta = JSON.parse(sandbox.apiPoll(JSON.stringify({ baseRev: 1 })));
+check('collab: incremental poll returns only ops after baseRev',
+  pollDelta.ok && pollDelta.changed === true && pollDelta.rev === 3 && pollDelta.remoteOps.length === 2 && pollDelta.fullState === null);
+
+// Concurrent edit of the SAME note field produces a conflict instead of silent overwrite
+const noteA = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [afterBoth],
+  _sync: {
+    baseRev: 3, actor: anna,
+    ops: [{ opId: 'op_n1', kind: 'note.update', tripId: 't_collab', noteId: 'n1', field: 'text', baseValue: 'Исходный текст', value: 'Версия Анны', actor: anna }]
+  }
+})));
+const noteB = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [afterBoth],
+  _sync: {
+    baseRev: 3, actor: boris,
+    ops: [{ opId: 'op_n2', kind: 'note.update', tripId: 't_collab', noteId: 'n1', field: 'text', baseValue: 'Исходный текст', value: 'Версия Бориса', actor: boris }]
+  }
+})));
+check('collab: same-field note conflict preserves server value and returns conflict details',
+  noteA.ok && noteA.conflicts.length === 0 &&
+  noteB.ok && noteB.conflicts.length === 1 && noteB.conflicts[0].serverValue === 'Версия Анны' && noteB.conflicts[0].clientValue === 'Версия Бориса' &&
+  JSON.parse(sandbox.apiLoadState()).state.trips[0].notes[0].text === 'Версия Анны');
+
+// Force-resolving the conflict applies Boris's text cleanly
+const noteForce = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [afterBoth],
+  _sync: {
+    baseRev: noteB.rev, actor: boris,
+    ops: [{ opId: 'op_n3', kind: 'note.update', tripId: 't_collab', noteId: 'n1', field: 'text', value: 'Версия Бориса', force: true, actor: boris }]
+  }
+})));
+check('collab: force resolution updates note value',
+  noteForce.ok && noteForce.conflicts.length === 0 && JSON.parse(sandbox.apiLoadState()).state.trips[0].notes[0].text === 'Версия Бориса');
+
+// Hostile patch keys (prototype pollution) and invalid IDs are ignored safely
+const hostileOp = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [afterBoth],
+  _sync: {
+    baseRev: noteForce.rev, actor: boris,
+    ops: [
+      { opId: 'op_sec1', kind: 'expense.update', tripId: 't_collab', expenseId: 'e1', patch: JSON.parse('{"__proto__":{"polluted":1},"note":"Безопасно"}'), actor: boris },
+      { opId: 'op_sec2', kind: 'place.delete', tripId: 'bad"id', placeId: 'p1', actor: boris }
+    ]
+  }
+})));
+check('collab: hostile op IDs and prototype keys are neutralized',
+  hostileOp.ok && ({}).polluted === undefined && JSON.parse(sandbox.apiLoadState()).state.trips[0].expenses[0].note === 'Безопасно');
+
+// Sample seed when trips already exist is a no-op (prevents duplicate sample trip on simultaneous first open)
+const seedNoop = JSON.parse(sandbox.apiSaveState(JSON.stringify({
+  version: 1, trips: [],
+  _sync: {
+    baseRev: hostileOp.rev, actor: anna,
+    ops: [{ opId: 'op_seed_late', kind: 'sample.seed', trip: { id: 'late_sample', name: 'Лишний', places: [] }, actor: anna }]
+  }
+})));
+check('collab: late sample.seed does not overwrite or duplicate existing trips',
+  seedNoop.ok && JSON.parse(sandbox.apiLoadState()).state.trips.length === 1);
+
+// Legacy plain apiSaveState after Sync sheet bumps rev and gives polling clients fullState
+const legacyAfter = JSON.parse(sandbox.apiSaveState(small));
+const pollAfterLegacy = JSON.parse(sandbox.apiPoll(JSON.stringify({ baseRev: noteForce.rev })));
+check('collab: legacy save bumps rev and triggers fullState resync on poll',
+  legacyAfter.ok && legacyAfter.rev > noteForce.rev && pollAfterLegacy.changed === true && Array.isArray(pollAfterLegacy.fullState?.trips));
+
+cacheStore.clear();

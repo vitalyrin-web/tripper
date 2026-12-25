@@ -1,6 +1,7 @@
 <script>
 'use strict';
 const Budget = (function () {
+  const formBase = new WeakMap();
   const EXP_CATS = {
     flight: { label: 'Перелёты', icon: 'plane', color: '#3f52e3' },
     stay: { label: 'Жильё', icon: 'bed', color: '#e23e57' },
@@ -46,12 +47,14 @@ const Budget = (function () {
         const v = s.byCat[k] || 0, p = total ? v / total * 100 : 0, c = EXP_CATS[k];
         return '<div class="cat-row"><span class="cat-ico" style="color:' + c.color + ';background:' + rgba(c.color, .12) + '">' + icon(c.icon, 14) + '</span><span class="cat-label">' + c.label + '</span><span class="bar"><span style="width:' + p + '%;background:' + c.color + '"></span></span><span class="cat-val">' + fmtMoney(v, t.currency) + '</span></div>';
       }).join('') + '</div></div>' +
-      '<div class="card list">' + (exps.length ? exps.map(expenseRow).join('') : '<div class="empty">Расходов пока нет. Добавьте первый — и увидите, куда уходит бюджет.</div>') + '</div>';
+      '<div class="card list">' + (exps.length ? exps.map(function (e) { return expenseRow(e, t); }).join('') : '<div class="empty">Расходов пока нет. Добавьте первый — и увидите, куда уходит бюджет.</div>') + '</div>';
   }
-  function expenseRow(e) {
+  function expenseRow(e, t) {
     const c = EXP_CATS[e.category] || EXP_CATS.other;
+    const author = e.updatedBy ? '<div class="item-author">' + Sync.authorTag(e, 'Изменено') + '</div>' : '';
+    const conflict = Sync.conflictBannerHtml('expense.update', t.id, e.id);
     return '<div class="row-item"><span class="cat-ico" style="color:' + c.color + ';background:' + rgba(c.color, .12) + '">' + icon(c.icon, 16) + '</span>' +
-      '<div class="main"><div class="name">' + esc(e.name) + '</div><div class="sub">' + (e.date ? fmtDate(e.date, true) : 'без даты') + (e.paidBy ? ' · оплатил(а): ' + esc(e.paidBy) : '') + (e.split > 1 ? ' · на ' + e.split + ' ' + plural(e.split, 'человека', 'человека', 'человек') : '') + (e.note ? ' · ' + esc(e.note) : '') + '</div></div>' +
+      '<div class="main"><div class="name">' + esc(e.name) + '</div><div class="sub">' + (e.date ? fmtDate(e.date, true) : 'без даты') + (e.paidBy ? ' · оплатил(а): ' + esc(e.paidBy) : '') + (e.split > 1 ? ' · на ' + e.split + ' ' + plural(e.split, 'человека', 'человека', 'человек') : '') + (e.note ? ' · ' + esc(e.note) : '') + '</div>' + author + conflict + '</div>' +
       '<div class="amount">' + fmtMoney(e.amount, e.currency) + '</div>' +
       '<div class="acts"><button class="btn ghost sm icon" data-action="edit-expense" data-id="' + e.id + '" aria-label="Изменить">' + icon('edit', 14) + '</button><button class="btn ghost sm icon danger" data-action="delete-expense" data-id="' + e.id + '" aria-label="Удалить">' + icon('trash', 14) + '</button></div></div>';
   }
@@ -68,6 +71,13 @@ const Budget = (function () {
       '<div class="row"><div class="field"><label>Разделить на (человек)</label><input class="input" name="split" type="number" min="1" step="1" value="' + (e.split || 1) + '"></div><div class="field"><label>Валюта</label><select class="input" name="currency">' + currencyOptions(e.currency).join('') + '</select></div></div>' +
       '<div class="field"><label>Комментарий</label><input class="input" name="note" value="' + esc(e.note || '') + '"></div>' +
       '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">' + (existing ? 'Сохранить' : 'Добавить') + '</button></div></form>');
+    const f = $('#modal-root form[data-form="expense"]');
+    if (f && existing) {
+      formBase.set(f, {
+        name: e.name, category: e.category, amount: e.amount, currency: e.currency,
+        date: e.date || '', paidBy: e.paidBy || '', split: e.split || 1, note: e.note || ''
+      });
+    }
   }
   function submitExpense(form) {
     const t = currentTrip();
@@ -77,8 +87,22 @@ const Budget = (function () {
     if (!(amount > 0)) { toast('Укажите сумму больше нуля'); return; }
     const data = { name: String(fd.get('name') || '').trim(), category: fd.get('category') || 'other', amount: amount, currency: fd.get('currency') || t.currency, date: fd.get('date') || '', paidBy: String(fd.get('paidBy') || '').trim(), split: Math.max(1, Number(fd.get('split')) || 1), note: String(fd.get('note') || '').trim() };
     if (!data.name) { toast('Укажите, что оплачено'); return; }
+    const baseFields = formBase.get(form) || null;
     let e = t.expenses.find(function (x) { return x.id === form.dataset.id; });
-    if (!e) { e = Object.assign({ id: uid() }, data); t.expenses.push(e); } else { Object.assign(e, data); }
+    const isNew = !e;
+    if (isNew) {
+      e = Object.assign({ id: uid() }, data);
+      Sync.stamp(e);
+      t.expenses.push(e);
+      Sync.stamp(t);
+      Sync.recordOp({ kind: 'expense.add', tripId: t.id, targetId: e.id, expense: JSON.parse(JSON.stringify(e)), summary: 'добавлен расход «' + e.name + '»' });
+    } else {
+      Object.assign(e, data);
+      Sync.stamp(e);
+      Sync.stamp(t);
+      Sync.clearConflictsFor('expense.update', t.id, e.id);
+      Sync.recordOp({ kind: 'expense.update', tripId: t.id, targetId: e.id, expenseId: e.id, patch: data, baseFields: baseFields, summary: 'обновлён расход «' + e.name + '»' });
+    }
     scheduleSave(); closeModal(); render();
     toast('Расход сохранён');
   }
@@ -89,7 +113,12 @@ const Budget = (function () {
     'delete-expense': function (el) {
       const t = currentTrip(); if (!t) return;
       const e = t.expenses.find(function (x) { return x.id === el.dataset.id; }); if (!e) return;
-      deleteWithConfirm('Удалить расход «' + e.name + '»?', function () { t.expenses = t.expenses.filter(function (x) { return x.id !== e.id; }); scheduleSave(); render(); });
+      deleteWithConfirm('Удалить расход «' + e.name + '»?', function () {
+        t.expenses = t.expenses.filter(function (x) { return x.id !== e.id; });
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'expense.delete', tripId: t.id, targetId: e.id, expenseId: e.id, summary: 'удалён расход «' + e.name + '»' });
+        scheduleSave(); render();
+      });
     }
   };
 

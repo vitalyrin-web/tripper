@@ -2,13 +2,82 @@
 'use strict';
 const Notes = (function () {
   /* ---------- Заметки ---------- */
-  function noteCard(n) {
-    return '<div class="card pad note"><div class="note-head"><input class="note-title" data-input="note-title" data-id="' + n.id + '" value="' + esc(n.title) + '" placeholder="Заголовок"><button class="btn ghost sm icon danger" data-action="delete-note" data-id="' + n.id + '" aria-label="Удалить заметку">' + icon('trash', 14) + '</button></div><textarea class="note-text" data-input="note-text" data-id="' + n.id + '" placeholder="Текст заметки">' + esc(n.text || '') + '</textarea></div>';
+  function noteCard(n, t) {
+    const conflict = Sync.conflictBannerHtml('note.update', t.id, n.id);
+    const author = n.updatedBy ? '<div class="note-author">' + Sync.authorTag(n, 'Изменено') + '</div>' : '';
+    return '<div class="card pad note" data-note-id="' + n.id + '">' +
+      conflict +
+      '<div class="note-head"><input class="note-title" data-input="note-title" data-id="' + n.id + '" value="' + esc(n.title) + '" placeholder="Заголовок"><button class="btn ghost sm icon danger" data-action="delete-note" data-id="' + n.id + '" aria-label="Удалить заметку">' + icon('trash', 14) + '</button></div>' +
+      '<textarea class="note-text" data-input="note-text" data-id="' + n.id + '" placeholder="Текст заметки">' + esc(n.text || '') + '</textarea>' +
+      author + '</div>';
   }
   function renderNotes(t) {
     const list = t.notes || [];
     return '<div class="section-head"><h2>Заметки</h2><button class="btn" data-action="add-note">' + icon('plus', 18) + ' Новая заметка</button></div>' +
-      (list.length ? '<div class="cards-grid">' + list.map(noteCard).join('') + '</div>' : '<div class="card empty">Записывайте сюда идеи, ссылки и всё, что не влезает в маршрут.</div>');
+      (list.length ? '<div class="cards-grid" id="notes-grid">' + list.map(function (n) { return noteCard(n, t); }).join('') + '</div>' : '<div class="card empty">Записывайте сюда идеи, ссылки и всё, что не влезает в маршрут.</div>');
+  }
+  function refreshNotes(t) {
+    // Точечное обновление карточек заметок без потери фокуса и набранного текста.
+    const list = t.notes || [];
+    const grid = $('#notes-grid');
+    const main = $('.layout > main');
+    if (!main) return;
+    if (!list.length) {
+      main.innerHTML = renderNotes(t);
+      return;
+    }
+    if (!grid) {
+      const y = window.scrollY;
+      main.innerHTML = renderNotes(t);
+      window.scrollTo(0, y);
+      return;
+    }
+    const protectedIds = new Set();
+    const active = document.activeElement;
+    if (active && active.matches && active.matches('.note-title, .note-text')) {
+      protectedIds.add(active.dataset.id);
+    }
+    Sync.peekPendingOps().forEach(function (op) {
+      if (op.kind === 'note.update' && op.noteId) protectedIds.add(op.noteId);
+    });
+    const existingCards = new Map();
+    $$('.note[data-note-id]', grid).forEach(function (el) {
+      existingCards.set(el.dataset.noteId, el);
+    });
+    const wantedIds = new Set(list.map(function (n) { return n.id; }));
+    existingCards.forEach(function (el, id) {
+      if (!wantedIds.has(id) && !protectedIds.has(id)) el.remove();
+    });
+    list.forEach(function (n, idx) {
+      const cur = existingCards.get(n.id);
+      const html = noteCard(n, t);
+      if (!cur) {
+        const ref = grid.children[idx] || null;
+        const tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        grid.insertBefore(tmp.firstElementChild, ref);
+      } else if (!protectedIds.has(n.id)) {
+        const tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        const nextEl = tmp.firstElementChild;
+        cur.replaceWith(nextEl);
+      } else {
+        // Для защищённой карточки (пользователь печатает) обновляем только баннер конфликта и автора.
+        const tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        const nextEl = tmp.firstElementChild;
+        const oldBox = $('.conflict-box', cur);
+        const newBox = $('.conflict-box', nextEl);
+        if (oldBox && !newBox) oldBox.remove();
+        else if (!oldBox && newBox) cur.insertAdjacentHTML('afterbegin', newBox.outerHTML);
+        else if (oldBox && newBox) oldBox.replaceWith(newBox);
+        const oldAuth = $('.note-author', cur);
+        const newAuth = $('.note-author', nextEl);
+        if (newAuth && !oldAuth) cur.insertAdjacentHTML('beforeend', newAuth.outerHTML);
+        else if (!newAuth && oldAuth) oldAuth.remove();
+        else if (oldAuth && newAuth) oldAuth.replaceWith(newAuth);
+      }
+    });
   }
 
   const actions = {
@@ -16,7 +85,11 @@ const Notes = (function () {
       const t = currentTrip(); if (!t) return;
       const blank = t.notes.find(function (n) { return !String(n.title || '').trim() && !String(n.text || '').trim(); });
       if (!blank) {
-        t.notes.unshift({ id: uid(), title: '', text: '' });
+        const note = { id: uid(), title: '', text: '' };
+        Sync.stamp(note);
+        t.notes.unshift(note);
+        Sync.stamp(t);
+        Sync.recordOp({ kind: 'note.add', tripId: t.id, targetId: note.id, note: JSON.parse(JSON.stringify(note)), summary: 'добавлена заметка' });
         scheduleSave(); render();
       }
       const el = blank ? $('.note-title[data-id="' + blank.id + '"]') : $('.note-title');
@@ -25,7 +98,13 @@ const Notes = (function () {
     'delete-note': function (el) {
       const t = currentTrip(); if (!t) return;
       const n = t.notes.find(function (x) { return x.id === el.dataset.id; }); if (!n) return;
-      deleteWithConfirm('Удалить заметку' + (n.title ? ' «' + n.title + '»' : '') + '?', function () { t.notes = t.notes.filter(function (x) { return x.id !== n.id; }); scheduleSave(); render(); });
+      deleteWithConfirm('Удалить заметку' + (n.title ? ' «' + n.title + '»' : '') + '?', function () {
+        t.notes = t.notes.filter(function (x) { return x.id !== n.id; });
+        Sync.stamp(t);
+        Sync.clearConflictsFor('note.update', t.id, n.id);
+        Sync.recordOp({ kind: 'note.delete', tripId: t.id, targetId: n.id, noteId: n.id, summary: 'удалена заметка' + (n.title ? ' «' + n.title + '»' : '') });
+        scheduleSave(); render();
+      });
     }
   };
   function updateNote(el) {
@@ -33,9 +112,24 @@ const Notes = (function () {
     if (!el || !t) return;
     const n = t.notes.find(function (x) { return x.id === el.dataset.id; });
     if (!n) return;
-    if (el.dataset.input === 'note-title') n.title = el.value; else n.text = el.value;
+    const field = el.dataset.input === 'note-title' ? 'title' : el.dataset.input === 'note-text' ? 'text' : null;
+    if (!field) return;
+    const baseValue = n[field];
+    n[field] = el.value;
+    Sync.stamp(n);
+    Sync.stamp(t);
+    Sync.recordOp({
+      kind: 'note.update',
+      tripId: t.id,
+      targetId: n.id,
+      noteId: n.id,
+      field: field,
+      value: el.value,
+      baseValue: baseValue,
+      summary: 'обновлена заметка' + (n.title ? ' «' + n.title + '»' : '')
+    });
     scheduleSave();
   }
-  return { render: renderNotes, input: updateNote, actions };
+  return { render: renderNotes, refresh: refreshNotes, input: updateNote, actions };
 })();
 </script>

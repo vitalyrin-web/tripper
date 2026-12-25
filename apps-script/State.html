@@ -1,14 +1,18 @@
 <script>
 'use strict';
-/* ---------- Состояние и хранилище ---------- */
+/* ---------- Состояние, синхронизация и хранилище ---------- */
 let state = { version: 1, trips: [] };
 let meta = {};
 const route = { view: 'home', tripId: null, tab: 'itinerary' };
 const ui = { mapDay: 'all', mapAdd: false, focus: null, focusBooking: null };
 let saveTimer = null, saving = false, dirty = false, retryDelay = 0, saveFailed = false;
 let saveState = 'ok', saveText = 'Сохранено';
+let pollTimer = null, polling = false;
+const tabChannelId = uid();
 const GAS = typeof google !== 'undefined' && google.script && google.script.run;
+const HAS_GAS_POLL = !!(GAS && typeof google.script.run.apiPoll === 'function');
 const CORRUPT_STATE = 'Сохранённые данные повреждены и не могут быть прочитаны.';
+
 const Store = {
   load: async function () {
     if (GAS) {
@@ -28,17 +32,174 @@ const Store = {
     return { error: CORRUPT_STATE };
   },
   save: async function (json) {
+    const sentOps = Sync.peekPendingOps();
     if (GAS) {
+      const payload = JSON.parse(json);
+      payload._sync = {
+        baseRev: Sync.getRev(),
+        ops: sentOps,
+        actor: Sync.actor(),
+        presence: Sync.presence()
+      };
       const response = await new Promise(function (resolve, reject) {
-        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiSaveState(json);
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiSaveState(JSON.stringify(payload));
       });
-      if (!JSON.parse(response).ok) throw new Error('Сервер не подтвердил запись');
+      let res;
+      try { res = JSON.parse(response); } catch (e) { throw new Error('Сервер не подтвердил запись'); }
+      if (!res || !res.ok) throw new Error('Сервер не подтвердил запись');
+      Sync.acknowledgeOps(sentOps, res.appliedIds);
+      if (Array.isArray(res.conflicts) && res.conflicts.length) {
+        res.conflicts.forEach(function (c) { Sync.addConflict(c); });
+      }
+      handleSyncPayload(res, sentOps);
       return;
     }
     localStorage.setItem('tripper.v1', json);
+    Sync.acknowledgeOps(sentOps);
+    broadcastLocal({ type: 'ops', sender: tabChannelId, ops: sentOps });
+  },
+  poll: async function () {
+    if (!HAS_GAS_POLL) return null;
+    const response = await new Promise(function (resolve, reject) {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiPoll(JSON.stringify({
+        baseRev: Sync.getRev(),
+        presence: Sync.presence()
+      }));
+    });
+    try { return JSON.parse(response); } catch (e) { return null; }
   }
 };
 
+/* ---------- Применение входящих изменений от других участников ---------- */
+function handleSyncPayload(res, justSentOps) {
+  if (!res || typeof res !== 'object') return;
+  if (typeof res.rev === 'number') Sync.setRev(res.rev);
+  if (Array.isArray(res.presence)) Sync.setOnlineUsers(res.presence, true);
+
+  const myId = Sync.actor().id;
+  const sentIds = new Set((justSentOps || []).map(function (o) { return o.opId; }));
+  const touchedTabs = new Set();
+  let deletedTrip = false;
+  let hasChanges = false;
+
+  if (res.fullState && Array.isArray(res.fullState.trips)) {
+    const curId = route.tripId;
+    const stillExists = !curId || res.fullState.trips.some(function (x) { return x && x.id === curId; });
+    state = normalize(res.fullState);
+    hasChanges = true;
+    if (!stillExists) deletedTrip = true;
+    ['home', 'itinerary', 'map', 'budget', 'packing', 'bookings', 'notes'].forEach(function (tab) { touchedTabs.add(tab); });
+    if (Array.isArray(res.remoteOps)) Sync.ingestOpsToActivity(res.remoteOps);
+  } else if (Array.isArray(res.remoteOps) && res.remoteOps.length) {
+    Sync.ingestOpsToActivity(res.remoteOps);
+    res.remoteOps.forEach(function (rawOp) {
+      if (!rawOp || !rawOp.opId || sentIds.has(rawOp.opId)) return;
+      const op = (rawOp.op && typeof rawOp.op === 'object')
+        ? Object.assign({}, rawOp.op, { rev: rawOp.rev, actor: rawOp.actor || rawOp.op.actor, at: rawOp.at || rawOp.op.at })
+        : rawOp;
+      const outcome = Sync.applyRemoteOp(op);
+      if (outcome.changed) {
+        hasChanges = true;
+        outcome.touchedTabs.forEach(function (tab) { touchedTabs.add(tab); });
+      }
+      if (outcome.deletedTrip) deletedTrip = true;
+      if (outcome.replacedTripId && route.tripId === outcome.replacedTripId && outcome.newTripId) {
+        route.tripId = outcome.newTripId;
+        if (typeof history !== 'undefined' && typeof location !== 'undefined') {
+          history.replaceState(null, '', '#/trip/' + encodeURIComponent(outcome.newTripId) + '/' + encodeURIComponent(route.tab || 'itinerary'));
+        }
+      }
+    });
+  }
+
+  if (hasChanges || deletedTrip) {
+    const otherOps = (res.remoteOps || []).filter(function (op) {
+      return op && !sentIds.has(op.opId) && op.kind !== 'trip.setCenter' && op.kind !== 'sample.seed' &&
+        (!op.actor || op.actor.id !== myId);
+    });
+    applyRemoteUiUpdate({ touchedTabs: touchedTabs, deletedTrip: deletedTrip, otherOps: otherOps });
+  }
+}
+
+/* ---------- Локальная синхронизация между вкладками ---------- */
+let localChannel = null;
+function broadcastLocal(msg) {
+  if (GAS || !localChannel) return;
+  try { localChannel.postMessage(msg); } catch (e) { /* ignore */ }
+}
+function initLocalCollab() {
+  if (GAS) return;
+  Sync.mergeLocalPresence();
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      localChannel = new BroadcastChannel('tripper-collab-v1');
+      localChannel.onmessage = function (ev) {
+        const msg = ev && ev.data;
+        if (!msg || msg.sender === tabChannelId) return;
+        if (msg.type === 'presence') {
+          Sync.mergeLocalPresence();
+          return;
+        }
+        if (msg.type === 'ops' && Array.isArray(msg.ops)) {
+          const myId = Sync.actor().id;
+          const touchedTabs = new Set();
+          let deletedTrip = false, hasChanges = false;
+          Sync.ingestOpsToActivity(msg.ops);
+          Sync.mergeLocalPresence();
+          msg.ops.forEach(function (op) {
+            const outcome = Sync.applyRemoteOp(op);
+            if (outcome.changed) {
+              hasChanges = true;
+              outcome.touchedTabs.forEach(function (tab) { touchedTabs.add(tab); });
+            }
+            if (outcome.deletedTrip) deletedTrip = true;
+          });
+          if (hasChanges || deletedTrip) {
+            const otherOps = msg.ops.filter(function (op) {
+              return op && op.kind !== 'trip.setCenter' && (!op.actor || op.actor.id !== myId);
+            });
+            applyRemoteUiUpdate({ touchedTabs: touchedTabs, deletedTrip: deletedTrip, otherOps: otherOps });
+          }
+        }
+      };
+    } catch (e) { localChannel = null; }
+  }
+  window.addEventListener('storage', function (e) {
+    if (e.key === 'tripper.presence.v1') {
+      Sync.mergeLocalPresence();
+    } else if (e.key === 'tripper.v1' && !dirty && !saving && e.newValue) {
+      try {
+        const next = normalize(JSON.parse(e.newValue));
+        state = next;
+        applyRemoteUiUpdate({ touchedTabs: new Set(['home', 'itinerary', 'map', 'budget', 'packing', 'bookings', 'notes']), deletedTrip: !!(route.tripId && !currentTrip()), otherOps: [] });
+      } catch (err) { /* ignore */ }
+    }
+  });
+}
+
+/* ---------- Фоновый опрос (polling) ---------- */
+function schedulePoll(immediate) {
+  if (!HAS_GAS_POLL) return;
+  clearTimeout(pollTimer);
+  if (document.hidden) return;
+  pollTimer = setTimeout(function () {
+    pollNow().finally(function () { schedulePoll(false); });
+  }, immediate ? 500 : Sync.POLL_MS);
+}
+async function pollNow() {
+  if (!HAS_GAS_POLL || polling || document.hidden) return;
+  polling = true;
+  try {
+    const res = await Store.poll();
+    if (res && res.ok) handleSyncPayload(res);
+  } catch (e) {
+    // Сбой фонового опроса не ломает локальную работу и не перекрывает статус сохранения.
+  } finally {
+    polling = false;
+  }
+}
+
+/* ---------- Статус и автосохранение ---------- */
 function setSaveStatus(kind, text) {
   saveState = kind; saveText = text;
   const el = $('#save-status');
@@ -75,13 +236,34 @@ async function saveNow() {
   }
 }
 
-document.addEventListener('visibilitychange', function () { if (document.hidden) saveNow(); });
+document.addEventListener('visibilitychange', function () {
+  if (document.hidden) {
+    clearTimeout(pollTimer);
+    saveNow();
+  } else if (GAS) {
+    Sync.updateSelfPresence();
+    schedulePoll(true);
+  } else {
+    Sync.mergeLocalPresence();
+    broadcastLocal({ type: 'presence', sender: tabChannelId });
+  }
+});
+window.addEventListener('focus', function () {
+  if (GAS) {
+    Sync.updateSelfPresence();
+    schedulePoll(true);
+  } else {
+    Sync.mergeLocalPresence();
+    broadcastLocal({ type: 'presence', sender: tabChannelId });
+  }
+});
 window.addEventListener('pagehide', saveNow);
 window.addEventListener('beforeunload', function (e) {
   if (dirty) saveNow();
   if ((GAS && saving) || saveFailed) { e.preventDefault(); e.returnValue = true; }
 });
 
+/* ---------- Проверка и нормализация данных ---------- */
 function normalizeList(list) {
   if (!Array.isArray(list)) throw new Error(CORRUPT_STATE);
   const ids = new Set();
@@ -104,6 +286,20 @@ function finiteNumber(value) {
 function asText(value) { return typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value) ? String(value) : ''; }
 function asDate(value) { return parseISO(value) ? String(value) : ''; }
 function asTextFields(item, keys) { keys.forEach(function (k) { item[k] = asText(item[k]); }); }
+function normalizeAuthorMeta(item) {
+  if ('createdBy' in item) {
+    const c = Sync.normalizeActor(item.createdBy);
+    if (c) item.createdBy = c; else delete item.createdBy;
+  }
+  if ('updatedBy' in item) {
+    const u = Sync.normalizeActor(item.updatedBy);
+    if (u) item.updatedBy = u; else delete item.updatedBy;
+  }
+  if ('updatedAt' in item) {
+    const ok = typeof item.updatedAt === 'string' && item.updatedAt.length <= 40 && isFinite(Date.parse(item.updatedAt));
+    if (!ok) delete item.updatedAt;
+  }
+}
 function normalizeCoordinates(item) {
   if (item.lat == null || item.lng == null || item.lat === '' || item.lng === '' ||
       !(Math.abs(item.lat) <= 90 && Math.abs(item.lng) <= 180)) {
@@ -117,6 +313,7 @@ function normalizeCoordinates(item) {
 // id, перечисления, числа, даты и ссылки. Значения, которые вставляются в разметку без esc(), проверяются здесь.
 function normalize(s) {
   if (!s) throw new Error(CORRUPT_STATE);
+  delete s._sync;
   normalizeList(s.trips);
   s.version = 1;
   s.trips.forEach(function (t) {
@@ -124,6 +321,7 @@ function normalize(s) {
       if (t[k] == null) t[k] = [];
       normalizeList(t[k]);
     });
+    normalizeAuthorMeta(t);
     asTextFields(t, ['name', 'destination']);
     t.name = t.name.trim() || 'Без названия';
     t.currency = currencyCode(t.currency, 'RUB');
@@ -141,6 +339,7 @@ function normalize(s) {
     }
     const days = dayCount(t);
     t.places.forEach(function (p) {
+      normalizeAuthorMeta(p);
       asTextFields(p, ['name', 'address', 'notes', 'time']);
       p.category = oneOf(p.category, Itinerary.categories, 'other');
       p.order = finiteNumber(p.order) || 0;
@@ -153,12 +352,14 @@ function normalize(s) {
       item.cost = finiteNumber(item.cost);
     });
     t.bookings.forEach(function (b) {
+      normalizeAuthorMeta(b);
       asTextFields(b, ['title', 'address', 'confirmation', 'notes']);
       b.type = oneOf(b.type, Bookings.types, 'other');
       b.start = asDate(b.start);
       b.end = asDate(b.end);
     });
     t.expenses.forEach(function (e) {
+      normalizeAuthorMeta(e);
       asTextFields(e, ['name', 'note', 'paidBy']);
       e.date = asDate(e.date);
       e.amount = finiteNumber(e.amount) || 0;
@@ -166,8 +367,15 @@ function normalize(s) {
       e.split = Number.isInteger(e.split) && e.split > 0 ? e.split : 1;
       e.category = oneOf(e.category, Budget.categories, 'other');
     });
-    t.checklists.forEach(Packing.normalize);
-    t.notes.forEach(function (n) { asTextFields(n, ['title', 'text']); });
+    t.checklists.forEach(function (cl) {
+      normalizeAuthorMeta(cl);
+      Packing.normalize(cl);
+      cl.items.forEach(normalizeAuthorMeta);
+    });
+    t.notes.forEach(function (n) {
+      normalizeAuthorMeta(n);
+      asTextFields(n, ['title', 'text']);
+    });
   });
   return s;
 }

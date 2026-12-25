@@ -1,0 +1,1012 @@
+<script>
+'use strict';
+/* ---------- Профиль участника, присутствие, авторство и конфликты ---------- */
+const Sync = (function () {
+  const ACTOR_KEY = 'tripper.actor.v1';
+  const PRESENCE_KEY = 'tripper.presence.v1';
+  const ACTOR_COLORS = ['#006e72', '#3f52e3', '#e23e57', '#17b978', '#ec9b3b', '#5a378c', '#17a2b8', '#d96b27'];
+  const PRESENCE_TTL_MS = 45000;
+  const POLL_MS = 4000;
+  const MAX_ACTIVITY = 80;
+
+  function validColor(c, fallback) {
+    return typeof c === 'string' && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c) ? c : (fallback || ACTOR_COLORS[0]);
+  }
+  function validId(id) {
+    return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id) && !(id in Object.prototype);
+  }
+  function normalizeActor(raw, fallbackColor) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const id = validId(raw.id) ? raw.id : null;
+    if (!id) return null;
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 40) : '';
+    const color = validColor(raw.color, fallbackColor || ACTOR_COLORS[0]);
+    const role = raw.role === 'owner' || raw.role === 'editor' || raw.role === 'viewer' ? raw.role : 'editor';
+    return { id: id, name: name || 'Участник', color: color, role: role };
+  }
+  function initials(name) {
+    const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (!parts.length) return '?';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+  }
+  function fmtRelTime(iso) {
+    if (!iso) return '';
+    const t = Date.parse(iso);
+    if (!isFinite(t)) return '';
+    const diff = Math.max(0, Math.floor((Date.now() - t) / 1000));
+    if (diff < 45) return 'только что';
+    if (diff < 3600) return Math.floor(diff / 60) + ' мин назад';
+    if (diff < 86400) return Math.floor(diff / 3600) + ' ч назад';
+    const d = new Date(t);
+    return d.getUTCDate() + ' ' + MONTHS[d.getUTCMonth()];
+  }
+  function authorTag(entity, label) {
+    if (!entity || !entity.updatedBy) return '';
+    const a = normalizeActor(entity.updatedBy);
+    if (!a) return '';
+    const rel = fmtRelTime(entity.updatedAt);
+    const prefix = label || 'Изменено';
+    const title = prefix + ': ' + a.name + (rel ? ' · ' + rel : '');
+    return '<span class="author-tag" title="' + esc(title) + '">' +
+      '<span class="author-dot" style="background:' + esc(a.color) + '"></span>' +
+      '<span class="author-name">' + esc(a.name) + '</span>' +
+      (rel ? '<span class="author-time"> · ' + esc(rel) + '</span>' : '') +
+      '</span>';
+  }
+
+  /* ---------- Личный профиль участника ---------- */
+  let actor = loadActor();
+  let serverEmail = '';
+  let accessRole = 'editor';
+
+  function makeActorId() {
+    return 'u_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+  function colorForId(id) {
+    let h = 0;
+    for (let i = 0; i < id.length; i++) h = ((h << 5) - h + id.charCodeAt(i)) | 0;
+    return ACTOR_COLORS[Math.abs(h) % ACTOR_COLORS.length];
+  }
+  function loadActor() {
+    try {
+      const raw = localStorage.getItem(ACTOR_KEY);
+      if (raw) {
+        const parsed = normalizeActor(JSON.parse(raw));
+        if (parsed) return parsed;
+      }
+    } catch (e) { /* приватный режим */ }
+    const id = makeActorId();
+    return { id: id, name: 'Гость ' + id.slice(-4).toUpperCase(), color: colorForId(id), role: 'editor' };
+  }
+  function saveActor(next) {
+    actor = normalizeActor(next, actor.color) || actor;
+    try { localStorage.setItem(ACTOR_KEY, JSON.stringify(actor)); } catch (e) { /* ignore */ }
+    return actor;
+  }
+  function applyServerUser(email) {
+    if (typeof email !== 'string' || !email.trim()) return;
+    serverEmail = email.trim();
+    try {
+      // Если пользователь ещё не выбирал имя вручную, подставляем имя из Google-аккаунта.
+      if (!localStorage.getItem(ACTOR_KEY)) {
+        const nice = cap(serverEmail.split('@')[0].replace(/[._-]+/g, ' ').trim()).slice(0, 40);
+        if (nice) saveActor({ id: actor.id, name: nice, color: actor.color, role: actor.role });
+      }
+    } catch (e) { /* ignore */ }
+  }
+  function getActor() { return Object.assign({}, actor); }
+  function getAccessRole() { return accessRole; }
+  function setAccessRole(role) { if (role) accessRole = role; }
+
+  /* ---------- Присутствие (кто онлайн) ---------- */
+  let onlineUsers = [];
+  const TAB_LABELS = {
+    home: 'Поездки',
+    itinerary: 'Маршрут',
+    map: 'Карта',
+    budget: 'Бюджет',
+    packing: 'Сборы',
+    bookings: 'Бронирования',
+    notes: 'Заметки'
+  };
+
+  function myPresencePayload() {
+    const inTrip = typeof route !== 'undefined' && route.view === 'trip' && route.tripId;
+    return {
+      id: actor.id,
+      name: actor.name,
+      color: actor.color,
+      tripId: inTrip ? route.tripId : null,
+      tab: inTrip ? route.tab : 'home'
+    };
+  }
+
+  function setOnlineUsers(list, notify) {
+    if (!Array.isArray(list)) return;
+    const now = Date.now();
+    const map = Object.create(null);
+    list.forEach(function (u) {
+      const a = normalizeActor(u);
+      if (!a) return;
+      if (u.at && (now - Number(u.at)) > PRESENCE_TTL_MS) return;
+      const tripId = validId(u.tripId) ? u.tripId : null;
+      const tab = u.tab && Object.prototype.hasOwnProperty.call(TAB_LABELS, u.tab) ? u.tab : 'home';
+      map[a.id] = { id: a.id, name: a.name, color: a.color, tripId: tripId, tab: tab, at: u.at || now };
+    });
+    // Всегда включаем текущего пользователя, чтобы аватарка не мигала между опросами.
+    const me = myPresencePayload();
+    map[me.id] = Object.assign({}, me, { at: now });
+    const prevIds = onlineUsers.map(function (u) { return u.id; }).sort().join(',');
+    onlineUsers = Object.keys(map).map(function (k) { return map[k]; }).sort(function (a, b) {
+      if (a.id === me.id) return -1;
+      if (b.id === me.id) return 1;
+      return a.name.localeCompare(b.name);
+    });
+    const nextIds = onlineUsers.map(function (u) { return u.id; }).sort().join(',');
+    if (notify && prevIds !== nextIds) renderPresence();
+    else renderPresence();
+  }
+
+  function updateSelfPresence() {
+    const me = myPresencePayload();
+    const now = Date.now();
+    const next = onlineUsers.filter(function (u) { return u.id !== me.id; });
+    next.unshift(Object.assign({}, me, { at: now }));
+    setOnlineUsers(next, true);
+  }
+
+  function mergeLocalPresence() {
+    let map = Object.create(null);
+    try {
+      const raw = localStorage.getItem(PRESENCE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') map = parsed;
+      }
+    } catch (e) { map = Object.create(null); }
+    const now = Date.now();
+    Object.keys(map).forEach(function (k) {
+      if (!map[k] || (now - Number(map[k].at || 0)) > PRESENCE_TTL_MS) delete map[k];
+    });
+    const me = myPresencePayload();
+    map[me.id] = Object.assign({}, me, { at: now });
+    try { localStorage.setItem(PRESENCE_KEY, JSON.stringify(map)); } catch (e) { /* ignore */ }
+    setOnlineUsers(Object.keys(map).map(function (k) { return map[k]; }), true);
+  }
+
+  function presenceHtml() {
+    const me = myPresencePayload();
+    const shown = onlineUsers.slice(0, 5);
+    const extra = Math.max(0, onlineUsers.length - shown.length);
+    const avatars = shown.map(function (u) {
+      const isMe = u.id === me.id;
+      const place = u.tripId && TAB_LABELS[u.tab] ? TAB_LABELS[u.tab] : TAB_LABELS.home;
+      const tip = (isMe ? u.name + ' (вы)' : u.name) + ' · ' + place;
+      return '<button type="button" class="avatar' + (isMe ? ' me' : '') + '" data-actor-id="' + esc(u.id) + '" data-action="edit-profile"' +
+        ' style="background:' + esc(u.color) + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
+        esc(initials(u.name)) + '<span class="online-dot"></span></button>';
+    }).join('');
+    return avatars +
+      (extra ? '<button type="button" class="avatar more" data-action="open-presence" title="Ещё онлайн: ' + extra + '" aria-label="Показать всех участников онлайн">+' + extra + '</button>' : '') +
+      (onlineUsers.length > 1 ? '<button type="button" class="presence-count" data-action="open-presence" title="Сейчас онлайн: ' + onlineUsers.length + '" aria-label="Участники онлайн (' + onlineUsers.length + ')">' + onlineUsers.length + '</button>' : '');
+  }
+
+  function renderPresence() {
+    const el = typeof document !== 'undefined' && $('#presence-bar');
+    if (!el) return;
+    const next = presenceHtml();
+    if (el._lastHtml === next) return;
+    // Точечное обновление DOM: существующие кнопки участников (особенно активная в момент клика) не пересоздаются.
+    const existing = Object.create(null);
+    Array.from(el.children).forEach(function (child) {
+      if (child.dataset && child.dataset.actorId) {
+        existing[child.dataset.actorId] = child;
+      } else {
+        child.remove();
+      }
+    });
+    const me = myPresencePayload();
+    const shown = onlineUsers.slice(0, 5);
+    const extra = Math.max(0, onlineUsers.length - shown.length);
+    const wanted = [];
+    shown.forEach(function (u) {
+      const isMe = u.id === me.id;
+      const place = u.tripId && TAB_LABELS[u.tab] ? TAB_LABELS[u.tab] : TAB_LABELS.home;
+      const tip = (isMe ? u.name + ' (вы)' : u.name) + ' · ' + place;
+      let btn = existing[u.id];
+      if (!btn) {
+        btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.actorId = u.id;
+        btn.dataset.action = 'edit-profile';
+        btn.innerHTML = '<span class="online-dot"></span>';
+      }
+      btn.className = 'avatar' + (isMe ? ' me' : '');
+      btn.style.background = u.color;
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+      if (btn.firstChild && btn.firstChild.nodeType === 3) {
+        if (btn.firstChild.nodeValue !== initials(u.name)) btn.firstChild.nodeValue = initials(u.name);
+      } else {
+        btn.insertBefore(document.createTextNode(initials(u.name)), btn.firstChild);
+      }
+      wanted.push(btn);
+    });
+    if (extra) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.className = 'avatar more';
+      more.dataset.action = 'open-presence';
+      more.title = 'Ещё онлайн: ' + extra;
+      more.setAttribute('aria-label', 'Показать всех участников онлайн');
+      more.textContent = '+' + extra;
+      wanted.push(more);
+    }
+    if (onlineUsers.length > 1) {
+      const cnt = document.createElement('button');
+      cnt.type = 'button';
+      cnt.className = 'presence-count';
+      cnt.dataset.action = 'open-presence';
+      cnt.title = 'Сейчас онлайн: ' + onlineUsers.length;
+      cnt.setAttribute('aria-label', 'Участники онлайн (' + onlineUsers.length + ')');
+      cnt.textContent = String(onlineUsers.length);
+      wanted.push(cnt);
+    }
+    // Синхронизируем порядок и состав детей без отсоединения уже стоящих на месте узлов.
+    wanted.forEach(function (node, idx) {
+      if (el.children[idx] !== node) {
+        el.insertBefore(node, el.children[idx] || null);
+      }
+    });
+    while (el.children.length > wanted.length) {
+      el.lastElementChild.remove();
+    }
+    el._lastHtml = next;
+  }
+
+  /* ---------- Конфликты одновременного редактирования ---------- */
+  let conflicts = [];
+
+  function addConflict(item) {
+    if (!item || !item.tripId || !item.targetId) return;
+    const key = [item.kind, item.tripId, item.targetId, item.field || (item.fields ? Object.keys(item.fields).sort().join(',') : '')].join('|');
+    const existing = conflicts.find(function (c) { return c.key === key; });
+    const entry = Object.assign({ id: existing ? existing.id : uid(), key: key }, item);
+    if (existing) Object.assign(existing, entry);
+    else conflicts.push(entry);
+    renderConflicts();
+  }
+  function getConflicts(filterFn) {
+    return filterFn ? conflicts.filter(filterFn) : conflicts.slice();
+  }
+  function dismissConflict(id) {
+    conflicts = conflicts.filter(function (c) { return c.id !== id; });
+    renderConflicts();
+  }
+  function clearConflictsFor(kind, tripId, targetId) {
+    conflicts = conflicts.filter(function (c) { return !(c.kind === kind && c.tripId === tripId && c.targetId === targetId); });
+    renderConflicts();
+  }
+  function conflictBannerHtml(kind, tripId, targetId, field) {
+    const list = conflicts.filter(function (c) {
+      return c.kind === kind && c.tripId === tripId && c.targetId === targetId && (field ? c.field === field : true);
+    });
+    if (!list.length) return '';
+    return list.map(function (c) {
+      const who = c.serverActor && c.serverActor.name ? c.serverActor.name : 'другим участником';
+      let detail = '';
+      if (c.field) {
+        const snippet = String(c.serverValue || '').trim();
+        detail = snippet ? '<div class="conflict-preview">' + esc(snippet.slice(0, 220)) + (snippet.length > 220 ? '…' : '') + '</div>' : '';
+      } else if (c.fields) {
+        const names = Object.keys(c.fields).join(', ');
+        detail = '<div class="conflict-preview">Поля: ' + esc(names) + '</div>';
+      }
+      return '<div class="conflict-box" role="alert" data-conflict-id="' + esc(c.id) + '">' +
+        '<div class="conflict-text"><strong>Конфликт правки:</strong> ' + esc(who) + ' одновременно изменил(а) этот элемент.' + detail + '</div>' +
+        '<div class="conflict-acts">' +
+        '<button type="button" class="btn sm" data-action="conflict-mine" data-id="' + esc(c.id) + '">Применить мой вариант</button>' +
+        '<button type="button" class="btn secondary sm" data-action="conflict-server" data-id="' + esc(c.id) + '">Оставить версию ' + esc(who) + '</button>' +
+        '</div></div>';
+    }).join('');
+  }
+  function renderConflicts() {
+    if (typeof window !== 'undefined' && typeof onConflictsChanged === 'function') onConflictsChanged();
+  }
+
+  function resolveConflict(id, choice) {
+    const c = conflicts.find(function (x) { return x.id === id; });
+    if (!c) return;
+    conflicts = conflicts.filter(function (x) { return x.id !== id; });
+    if (choice === 'mine') {
+      if (c.kind === 'note.update') {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const n = t && (t.notes || []).find(function (x) { return x.id === c.targetId; });
+        if (n) {
+          n[c.field] = c.clientValue;
+          stamp(n, actor);
+          stamp(t, actor);
+          recordOp({
+            kind: 'note.update',
+            tripId: c.tripId,
+            targetId: n.id,
+            noteId: n.id,
+            field: c.field,
+            value: c.clientValue,
+            force: true,
+            summary: 'обновлена заметка' + (n.title ? ' «' + n.title + '»' : '')
+          });
+          scheduleSave();
+        }
+      } else if (c.kind === 'checklist.rename') {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const cl = t && (t.checklists || []).find(function (x) { return x.id === c.targetId; });
+        const nextName = c.fields && c.fields.name ? c.fields.name.clientValue : '';
+        if (cl && nextName) {
+          cl.name = nextName;
+          stamp(cl, actor);
+          stamp(t, actor);
+          recordOp({ kind: 'checklist.rename', tripId: c.tripId, targetId: cl.id, checklistId: cl.id, name: nextName, force: true, summary: 'список переименован в «' + nextName + '»' });
+          scheduleSave();
+        }
+      } else if (c.kind === 'trip.update' || c.kind === 'place.update' || c.kind === 'expense.update' || c.kind === 'booking.update') {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const target = !t ? null : c.kind === 'trip.update' ? t :
+          c.kind === 'place.update' ? (t.places || []).find(function (x) { return x.id === c.targetId; }) :
+          c.kind === 'expense.update' ? (t.expenses || []).find(function (x) { return x.id === c.targetId; }) :
+          (t.bookings || []).find(function (x) { return x.id === c.targetId; });
+        if (target && c.clientPatch) {
+          Object.assign(target, c.clientPatch);
+          stamp(target, actor);
+          if (target !== t) stamp(t, actor);
+          const op = {
+            kind: c.kind,
+            tripId: c.tripId,
+            targetId: target.id,
+            patch: c.clientPatch,
+            force: true,
+            summary: 'применена ваша версия правки'
+          };
+          if (c.kind === 'place.update') op.placeId = target.id;
+          else if (c.kind === 'expense.update') op.expenseId = target.id;
+          else if (c.kind === 'booking.update') op.bookingId = target.id;
+          recordOp(op);
+          scheduleSave();
+        }
+      }
+      toast('Ваша версия применена');
+    } else {
+      if (c.kind === 'note.update') {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const n = t && (t.notes || []).find(function (x) { return x.id === c.targetId; });
+        if (n) {
+          n[c.field] = c.serverValue;
+          if (c.serverActor) n.updatedBy = c.serverActor;
+          const inp = $('[data-input="note-' + c.field + '"][data-id="' + n.id + '"]');
+          if (inp) inp.value = c.serverValue;
+        }
+      } else if (c.kind === 'checklist.rename') {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const cl = t && (t.checklists || []).find(function (x) { return x.id === c.targetId; });
+        if (cl && c.fields && c.fields.name) {
+          cl.name = c.fields.name.serverValue;
+          if (c.serverActor) cl.updatedBy = c.serverActor;
+        }
+      } else if (c.fields) {
+        const t = state.trips.find(function (x) { return x.id === c.tripId; });
+        const target = !t ? null : c.kind === 'trip.update' ? t :
+          c.kind === 'place.update' ? (t.places || []).find(function (x) { return x.id === c.targetId; }) :
+          c.kind === 'expense.update' ? (t.expenses || []).find(function (x) { return x.id === c.targetId; }) :
+          (t.bookings || []).find(function (x) { return x.id === c.targetId; });
+        if (target) {
+          Object.keys(c.fields).forEach(function (k) { target[k] = c.fields[k].serverValue; });
+          if (c.serverActor) target.updatedBy = c.serverActor;
+        }
+      }
+      toast('Оставлена актуальная версия');
+    }
+    renderConflicts();
+    if (typeof render === 'function' && !activeNoteInput()) render();
+  }
+
+  /* ---------- Журнал операций и локальная история ---------- */
+  let pendingOps = [];
+  let recentActivity = [];
+  let appliedOpIds = new Set();
+  let rev = 0;
+
+  function stamp(entity, byActor) {
+    const a = normalizeActor(byActor || actor, actor.color) || getActor();
+    if (!entity.createdBy) entity.createdBy = a;
+    entity.updatedBy = a;
+    entity.updatedAt = new Date().toISOString();
+  }
+  function rememberOpId(opId) {
+    if (!opId) return;
+    appliedOpIds.add(opId);
+    if (appliedOpIds.size > 600) {
+      const first = appliedOpIds.values().next().value;
+      appliedOpIds.delete(first);
+    }
+  }
+  function recordOp(op) {
+    const full = Object.assign({
+      opId: uid(),
+      actor: getActor(),
+      at: new Date().toISOString()
+    }, op);
+    // Склейка однотипных быстрых правок в очереди до отправки (защита от лишних запросов и ложных конфликтов).
+    if (full.kind === 'state.replace' || full.kind === 'sample.seed') {
+      pendingOps = [full];
+    } else if (full.kind === 'note.update') {
+      const prev = pendingOps.find(function (x) {
+        return x.kind === 'note.update' && x.tripId === full.tripId && x.noteId === full.noteId && x.field === full.field && !x.force;
+      });
+      if (prev && !full.force) {
+        prev.value = full.value;
+        prev.at = full.at;
+        prev.summary = full.summary;
+        prev.opId = full.opId;
+      } else {
+        pendingOps.push(full);
+      }
+    } else if (full.kind === 'item.toggle' || full.kind === 'item.qty') {
+      const prev = pendingOps.find(function (x) {
+        return x.kind === full.kind && x.tripId === full.tripId && x.checklistId === full.checklistId && x.itemId === full.itemId;
+      });
+      if (prev) Object.assign(prev, { done: full.done, qty: full.qty, at: full.at, summary: full.summary, opId: full.opId });
+      else pendingOps.push(full);
+    } else if (full.kind === 'trip.setCenter') {
+      const prev = pendingOps.find(function (x) { return x.kind === 'trip.setCenter' && x.tripId === full.tripId; });
+      if (prev) prev.center = full.center;
+      else pendingOps.push(full);
+    } else {
+      pendingOps.push(full);
+    }
+    if (full.kind !== 'trip.setCenter') {
+      recentActivity.unshift({
+        opId: full.opId,
+        kind: full.kind,
+        tripId: full.tripId || null,
+        targetId: full.targetId || null,
+        actor: full.actor,
+        summary: full.summary || '',
+        at: full.at
+      });
+      if (recentActivity.length > MAX_ACTIVITY) recentActivity.length = MAX_ACTIVITY;
+    }
+    return full;
+  }
+
+  function peekPendingOps() { return pendingOps.slice(); }
+  function acknowledgeOps(sentOps, appliedIds) {
+    const sentSet = new Set(sentOps.map(function (o) { return o.opId; }));
+    sentOps.forEach(function (o) { rememberOpId(o.opId); });
+    pendingOps = pendingOps.filter(function (o) { return !sentSet.has(o.opId); });
+    if (Array.isArray(appliedIds)) {
+      appliedIds.forEach(function (id) {
+        rememberOpId(id);
+        pendingOps = pendingOps.filter(function (o) { return o.opId !== id; });
+      });
+    }
+  }
+  function dropFailedNonRetryable(appliedIds) {
+    if (Array.isArray(appliedIds)) {
+      appliedIds.forEach(function (id) {
+        rememberOpId(id);
+        pendingOps = pendingOps.filter(function (o) { return o.opId !== id; });
+      });
+    }
+  }
+  function getRev() { return rev; }
+  function setRev(nextRev) { if (typeof nextRev === 'number' && isFinite(nextRev) && nextRev >= 0) rev = Math.max(rev, nextRev); }
+  function resetRev(nextRev) { if (typeof nextRev === 'number' && isFinite(nextRev) && nextRev >= 0) rev = nextRev; }
+  function getActivity(tripId) {
+    return tripId ? recentActivity.filter(function (a) { return a.tripId === tripId; }) : recentActivity.slice();
+  }
+  function ingestOpsToActivity(ops) {
+    if (!Array.isArray(ops)) return;
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const o = ops[i];
+      if (!o || o.kind === 'trip.setCenter') continue;
+      if (o.opId && appliedOpIds.has(o.opId)) continue;
+      recentActivity.unshift({
+        opId: o.opId,
+        kind: o.kind,
+        tripId: o.tripId || null,
+        targetId: o.targetId || null,
+        actor: normalizeActor(o.actor) || getActor(),
+        summary: o.summary || '',
+        at: o.at || new Date().toISOString()
+      });
+    }
+    if (recentActivity.length > MAX_ACTIVITY) recentActivity.length = MAX_ACTIVITY;
+  }
+
+  /* ---------- Клиентское применение операций (как на сервере) ---------- */
+  function placesForDayLocal(trip, day) {
+    const count = Math.min(MAX_DAYS, dayCount(trip));
+    return (trip.places || []).filter(function (p) {
+      return day == null ? p.day == null || p.day < 0 || p.day >= count : p.day === day;
+    }).sort(function (a, b) { return (a.order || 0) - (b.order || 0); });
+  }
+  function assignOrdersLocal(items) {
+    items.forEach(function (p, i) { p.order = i * 10; });
+  }
+  function movePlaceToEndLocal(trip, p, day) {
+    const count = Math.min(MAX_DAYS, dayCount(trip));
+    p.day = (Number.isInteger(day) && day >= 0 && day < count) ? day : null;
+    const items = placesForDayLocal(trip, p.day).filter(function (x) { return x !== p; });
+    items.push(p);
+    assignOrdersLocal(items);
+  }
+
+  // Применяет чужую операцию к локальному state. Возвращает { changed, touchedTabs, deletedTrip, noteConflict }.
+  function applyRemoteOp(op) {
+    if (!op || !op.kind) return { changed: false, touchedTabs: [] };
+    if (op.opId && appliedOpIds.has(op.opId)) return { changed: false, touchedTabs: [] };
+    const by = normalizeActor(op.actor) || getActor();
+    const at = op.at || new Date().toISOString();
+
+    if (op.kind === 'sample.seed') {
+      rememberOpId(op.opId);
+      if (!op.trip) return { changed: false, touchedTabs: [] };
+      const onlyPendingSeed = pendingOps.length > 0 && pendingOps.every(function (p) { return p.kind === 'sample.seed'; });
+      const prevTripId = state.trips.length === 1 && state.trips[0] ? state.trips[0].id : null;
+      if (state.trips.length > 0) {
+        // Гонка первого запуска: другой участник уже инициализировал таблицу раньше нас.
+        // Если мы ещё не успели внести свои правки, принимаем его поездку как общую.
+        if (!onlyPendingSeed) return { changed: false, touchedTabs: [] };
+        pendingOps = [];
+        if (typeof saveTimer !== 'undefined') { clearTimeout(saveTimer); saveTimer = null; }
+        if (typeof dirty !== 'undefined') dirty = false;
+        if (typeof setSaveStatus === 'function') setSaveStatus('ok', 'Сохранено');
+      }
+      state.trips = [op.trip];
+      normalize(state);
+      const allTabs = ['home', 'itinerary', 'map', 'budget', 'packing', 'bookings', 'notes'];
+      return {
+        changed: true,
+        touchedTabs: allTabs,
+        replacedTripId: prevTripId && prevTripId !== op.trip.id ? prevTripId : null,
+        newTripId: op.trip.id
+      };
+    }
+    if (op.kind === 'state.replace') {
+      rememberOpId(op.opId);
+      if (!Array.isArray(op.trips)) return { changed: false, touchedTabs: [] };
+      const curId = route.tripId;
+      const stillExists = !curId || op.trips.some(function (x) { return x && x.id === curId; });
+      state.trips = op.trips;
+      normalize(state);
+      return { changed: true, touchedTabs: ['home', 'itinerary', 'map', 'budget', 'packing', 'bookings', 'notes'], deletedTrip: !stillExists };
+    }
+    if (op.kind === 'trip.create' || op.kind === 'trip.duplicate') {
+      rememberOpId(op.opId);
+      if (!op.trip || !op.trip.id || state.trips.some(function (t) { return t.id === op.trip.id; })) {
+        return { changed: false, touchedTabs: [] };
+      }
+      state.trips.push(op.trip);
+      normalize(state);
+      return { changed: true, touchedTabs: ['home'] };
+    }
+    if (op.kind === 'trip.delete') {
+      rememberOpId(op.opId);
+      const prevLen = state.trips.length;
+      state.trips = state.trips.filter(function (t) { return t.id !== op.tripId; });
+      const deletedCurrent = route.tripId === op.tripId;
+      return { changed: state.trips.length !== prevLen, touchedTabs: ['home'], deletedTrip: deletedCurrent };
+    }
+
+    const trip = state.trips.find(function (t) { return t.id === op.tripId; });
+    if (!trip) {
+      rememberOpId(op.opId);
+      return { changed: false, touchedTabs: [] };
+    }
+
+    const touched = ['home'];
+    const t = function (tab) { if (touched.indexOf(tab) < 0) touched.push(tab); };
+
+    if (op.kind === 'trip.update') {
+      const prevDest = trip.destination;
+      const prevDays = dayCount(trip);
+      const patch = op.patch || {};
+      const allowed = ['name', 'destination', 'start', 'end', 'currency', 'budget', 'color', 'emoji', 'center'];
+      allowed.forEach(function (k) {
+        if (Object.prototype.hasOwnProperty.call(patch, k)) trip[k] = patch[k];
+      });
+      if (trip.destination !== prevDest && !Object.prototype.hasOwnProperty.call(patch, 'center')) trip.center = null;
+      const newDays = dayCount(trip);
+      if (newDays !== prevDays) {
+        const limit = Math.min(MAX_DAYS, newDays);
+        (trip.places || []).forEach(function (p) { if (p.day != null && p.day >= limit) p.day = null; });
+        t('map');
+      }
+      trip.updatedBy = by;
+      trip.updatedAt = at;
+      rememberOpId(op.opId);
+      normalize(state);
+      return { changed: true, touchedTabs: ['itinerary', 'budget', 'map', 'bookings'] };
+    }
+
+    if (op.kind === 'trip.setCenter') {
+      rememberOpId(op.opId);
+      if (!trip.center && hasCoordinates(op.center || {})) {
+        trip.center = { lat: Number(op.center.lat), lng: Number(op.center.lng) };
+      }
+      return { changed: false, touchedTabs: [] };
+    }
+
+    if (op.kind === 'place.add') {
+      rememberOpId(op.opId);
+      if (!op.place || !op.place.id || trip.places.some(function (p) { return p.id === op.place.id; })) {
+        return { changed: false, touchedTabs: [] };
+      }
+      trip.places.push(op.place);
+      movePlaceToEndLocal(trip, op.place, op.day !== undefined ? op.day : op.place.day);
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('itinerary'); t('map'); t('budget');
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'place.update') {
+      const p = trip.places.find(function (x) { return x.id === op.placeId; });
+      if (!p) return { changed: false, touchedTabs: [] };
+      const prevDay = p.day;
+      const allowed = ['name', 'address', 'category', 'day', 'time', 'lat', 'lng', 'cost', 'currency', 'url', 'notes', 'order'];
+      Object.keys(op.patch || {}).forEach(function (k) {
+        if (allowed.indexOf(k) >= 0) p[k] = op.patch[k];
+      });
+      if (Object.prototype.hasOwnProperty.call(op.patch || {}, 'day') && p.day !== prevDay) {
+        movePlaceToEndLocal(trip, p, p.day);
+      }
+      p.updatedBy = by; p.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      rememberOpId(op.opId);
+      normalize(state);
+      t('itinerary'); t('map'); t('budget');
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'place.delete') {
+      const before = trip.places.length;
+      trip.places = trip.places.filter(function (x) { return x.id !== op.placeId; });
+      if (trip.places.length !== before) { trip.updatedBy = by; trip.updatedAt = at; t('itinerary'); t('map'); t('budget'); }
+      rememberOpId(op.opId);
+      return { changed: trip.places.length !== before, touchedTabs: touched };
+    }
+
+    if (op.kind === 'place.moveDay') {
+      const p = trip.places.find(function (x) { return x.id === op.placeId; });
+      if (!p) return { changed: false, touchedTabs: [] };
+      movePlaceToEndLocal(trip, p, op.day);
+      p.updatedBy = by; p.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      rememberOpId(op.opId);
+      t('itinerary'); t('map');
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'place.reorder') {
+      const p = trip.places.find(function (x) { return x.id === op.placeId; });
+      if (!p) return { changed: false, touchedTabs: [] };
+      if (op.targetId && op.targetId !== p.id) {
+        const tgt = trip.places.find(function (x) { return x.id === op.targetId; });
+        if (!tgt) return { changed: false, touchedTabs: [] };
+        const count = Math.min(MAX_DAYS, dayCount(trip));
+        const day = Number.isInteger(tgt.day) && tgt.day >= 0 && tgt.day < count ? tgt.day : null;
+        const group = placesForDayLocal(trip, day).filter(function (x) { return x !== p; });
+        const idx = group.indexOf(tgt);
+        group.splice(op.before ? idx : idx + 1, 0, p);
+        assignOrdersLocal(group);
+        p.day = day;
+      } else {
+        movePlaceToEndLocal(trip, p, op.day);
+      }
+      p.updatedBy = by; p.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      rememberOpId(op.opId);
+      t('itinerary'); t('map');
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'day.optimize') {
+      const count = Math.min(MAX_DAYS, dayCount(trip));
+      const optDay = Number.isInteger(op.day) && op.day >= 0 && op.day < count ? op.day : null;
+      if (optDay == null) return { changed: false, touchedTabs: [] };
+      const items = placesForDayLocal(trip, optDay);
+      assignOrdersLocal(items);
+      trip.updatedBy = by; trip.updatedAt = at;
+      rememberOpId(op.opId);
+      t('itinerary'); t('map');
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'expense.add') {
+      if (!op.expense || !op.expense.id || trip.expenses.some(function (e) { return e.id === op.expense.id; })) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      trip.expenses.push(op.expense);
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('budget');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'expense.update') {
+      const e = trip.expenses.find(function (x) { return x.id === op.expenseId; });
+      if (!e) return { changed: false, touchedTabs: [] };
+      const allowed = ['name', 'category', 'amount', 'currency', 'date', 'paidBy', 'split', 'note'];
+      Object.keys(op.patch || {}).forEach(function (k) { if (allowed.indexOf(k) >= 0) e[k] = op.patch[k]; });
+      e.updatedBy = by; e.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('budget');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'expense.delete') {
+      const before = trip.expenses.length;
+      trip.expenses = trip.expenses.filter(function (x) { return x.id !== op.expenseId; });
+      if (trip.expenses.length !== before) { trip.updatedBy = by; trip.updatedAt = at; t('budget'); }
+      rememberOpId(op.opId);
+      return { changed: trip.expenses.length !== before, touchedTabs: touched };
+    }
+
+    if (op.kind === 'checklist.add') {
+      if (!op.checklist || !op.checklist.id || trip.checklists.some(function (c) { return c.id === op.checklist.id; })) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      trip.checklists.push(op.checklist);
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'checklist.rename') {
+      const cl = trip.checklists.find(function (c) { return c.id === op.checklistId; });
+      if (!cl) return { changed: false, touchedTabs: [] };
+      cl.name = String(op.name || '').trim() || cl.name;
+      cl.updatedBy = by; cl.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'checklist.delete') {
+      const before = trip.checklists.length;
+      trip.checklists = trip.checklists.filter(function (c) { return c.id !== op.checklistId; });
+      if (trip.checklists.length !== before) { trip.updatedBy = by; trip.updatedAt = at; t('packing'); }
+      rememberOpId(op.opId);
+      return { changed: trip.checklists.length !== before, touchedTabs: touched };
+    }
+
+    if (op.kind === 'checklist.applyTemplate') {
+      if (!op.template || !op.template.name || !Array.isArray(op.template.items)) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      let cl = trip.checklists.find(function (c) { return c.name === op.template.name; });
+      if (!cl) {
+        cl = { id: validId(op.checklistId) ? op.checklistId : uid(), name: op.template.name, items: [], createdBy: by, updatedBy: by, updatedAt: at };
+        trip.checklists.push(cl);
+      }
+      op.template.items.forEach(function (entry, idx) {
+        const txt = String(entry && entry.text || '').trim();
+        if (!txt || cl.items.some(function (i) { return i.text.toLowerCase() === txt.toLowerCase(); })) return;
+        const itemId = (op.itemIds && validId(op.itemIds[idx])) ? op.itemIds[idx] : uid();
+        cl.items.push({ id: itemId, text: txt, done: false, qty: 1, createdBy: by, updatedBy: by, updatedAt: at });
+      });
+      cl.updatedBy = by; cl.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'item.add') {
+      const cl = trip.checklists.find(function (c) { return c.id === op.checklistId; });
+      if (!cl || !op.item || !op.item.id || cl.items.some(function (i) { return i.id === op.item.id; })) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      cl.items.push(op.item);
+      cl.updatedBy = by; cl.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'item.toggle') {
+      const cl = trip.checklists.find(function (c) { return c.id === op.checklistId; });
+      const it = cl && cl.items.find(function (i) { return i.id === op.itemId; });
+      if (!it) return { changed: false, touchedTabs: [] };
+      it.done = !!op.done;
+      it.updatedBy = by; it.updatedAt = at;
+      cl.updatedBy = by; cl.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'item.qty') {
+      const cl = trip.checklists.find(function (c) { return c.id === op.checklistId; });
+      const it = cl && cl.items.find(function (i) { return i.id === op.itemId; });
+      if (!it) return { changed: false, touchedTabs: [] };
+      it.qty = Math.min(Math.max(Math.round(Number(op.qty) || 1), 1), 99);
+      it.updatedBy = by; it.updatedAt = at;
+      cl.updatedBy = by; cl.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      t('packing');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'item.delete') {
+      const cl = trip.checklists.find(function (c) { return c.id === op.checklistId; });
+      if (!cl) return { changed: false, touchedTabs: [] };
+      const before = cl.items.length;
+      cl.items = cl.items.filter(function (i) { return i.id !== op.itemId; });
+      if (cl.items.length !== before) {
+        cl.updatedBy = by; cl.updatedAt = at;
+        trip.updatedBy = by; trip.updatedAt = at;
+        t('packing');
+      }
+      rememberOpId(op.opId);
+      return { changed: cl.items.length !== before, touchedTabs: touched };
+    }
+
+    if (op.kind === 'booking.add') {
+      if (!op.booking || !op.booking.id || trip.bookings.some(function (b) { return b.id === op.booking.id; })) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      trip.bookings.push(op.booking);
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('bookings'); t('map');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'booking.update') {
+      const b = trip.bookings.find(function (x) { return x.id === op.bookingId; });
+      if (!b) return { changed: false, touchedTabs: [] };
+      const allowed = ['type', 'title', 'start', 'end', 'address', 'lat', 'lng', 'confirmation', 'url', 'cost', 'currency', 'notes'];
+      Object.keys(op.patch || {}).forEach(function (k) { if (allowed.indexOf(k) >= 0) b[k] = op.patch[k]; });
+      b.updatedBy = by; b.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('bookings'); t('map');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'booking.delete') {
+      const before = trip.bookings.length;
+      trip.bookings = trip.bookings.filter(function (x) { return x.id !== op.bookingId; });
+      if (trip.bookings.length !== before) { trip.updatedBy = by; trip.updatedAt = at; t('bookings'); t('map'); }
+      rememberOpId(op.opId);
+      return { changed: trip.bookings.length !== before, touchedTabs: touched };
+    }
+
+    if (op.kind === 'note.add') {
+      if (!op.note || !op.note.id || trip.notes.some(function (n) { return n.id === op.note.id; })) {
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      trip.notes.unshift(op.note);
+      trip.updatedBy = by; trip.updatedAt = at;
+      normalize(state);
+      t('notes');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'note.update') {
+      const n = trip.notes.find(function (x) { return x.id === op.noteId; });
+      if (!n) return { changed: false, touchedTabs: [] };
+      const field = op.field === 'title' ? 'title' : op.field === 'text' ? 'text' : null;
+      if (!field) return { changed: false, touchedTabs: [] };
+      // Не затираем поле, в котором пользователь прямо сейчас печатает — показываем баннер конфликта.
+      const inp = typeof document !== 'undefined' && $('[data-input="note-' + field + '"][data-id="' + n.id + '"]');
+      const hasPendingLocal = pendingOps.some(function (p) {
+        return p.kind === 'note.update' && p.tripId === trip.id && p.noteId === n.id && p.field === field;
+      });
+      if ((inp && document.activeElement === inp) || hasPendingLocal) {
+        if (n[field] !== op.value) {
+          addConflict({
+            kind: 'note.update',
+            tripId: trip.id,
+            targetId: n.id,
+            field: field,
+            serverValue: String(op.value == null ? '' : op.value),
+            serverActor: by,
+            clientValue: hasPendingLocal
+              ? pendingOps.find(function (p) { return p.kind === 'note.update' && p.noteId === n.id && p.field === field; }).value
+              : (inp ? inp.value : n[field]),
+            baseValue: n[field]
+          });
+        }
+        rememberOpId(op.opId);
+        return { changed: false, touchedTabs: [] };
+      }
+      n[field] = String(op.value == null ? '' : op.value);
+      n.updatedBy = by; n.updatedAt = at;
+      trip.updatedBy = by; trip.updatedAt = at;
+      t('notes');
+      rememberOpId(op.opId);
+      return { changed: true, touchedTabs: touched };
+    }
+
+    if (op.kind === 'note.delete') {
+      const before = trip.notes.length;
+      trip.notes = trip.notes.filter(function (x) { return x.id !== op.noteId; });
+      if (trip.notes.length !== before) { trip.updatedBy = by; trip.updatedAt = at; t('notes'); }
+      rememberOpId(op.opId);
+      return { changed: trip.notes.length !== before, touchedTabs: touched };
+    }
+
+    return { changed: false, touchedTabs: [] };
+  }
+
+  function activeNoteInput() {
+    return typeof document !== 'undefined' && document.activeElement &&
+      document.activeElement.matches && document.activeElement.matches('.note-title, .note-text');
+  }
+
+  return {
+    ACTOR_COLORS: ACTOR_COLORS,
+    POLL_MS: POLL_MS,
+    TAB_LABELS: TAB_LABELS,
+    normalizeActor: normalizeActor,
+    initials: initials,
+    fmtRelTime: fmtRelTime,
+    authorTag: authorTag,
+    actor: getActor,
+    saveActor: saveActor,
+    applyServerUser: applyServerUser,
+    accessRole: getAccessRole,
+    setAccessRole: setAccessRole,
+    presence: myPresencePayload,
+    setOnlineUsers: setOnlineUsers,
+    updateSelfPresence: updateSelfPresence,
+    mergeLocalPresence: mergeLocalPresence,
+    onlineUsers: function () { return onlineUsers.slice(); },
+    presenceHtml: presenceHtml,
+    renderPresence: renderPresence,
+    stamp: stamp,
+    recordOp: recordOp,
+    peekPendingOps: peekPendingOps,
+    acknowledgeOps: acknowledgeOps,
+    dropFailedNonRetryable: dropFailedNonRetryable,
+    getRev: getRev,
+    setRev: setRev,
+    resetRev: resetRev,
+    getActivity: getActivity,
+    ingestOpsToActivity: ingestOpsToActivity,
+    applyRemoteOp: applyRemoteOp,
+    rememberOpId: rememberOpId,
+    conflicts: getConflicts,
+    addConflict: addConflict,
+    dismissConflict: dismissConflict,
+    clearConflictsFor: clearConflictsFor,
+    conflictBannerHtml: conflictBannerHtml,
+    renderConflicts: renderConflicts,
+    resolveConflict: resolveConflict
+  };
+})();
+</script>
