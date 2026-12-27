@@ -1,0 +1,11 @@
+{
+  "name": "tripper",
+  "private": true,
+  "scripts": {
+    "push": "clasp push",
+    "status": "clasp status"
+  },
+  "devDependencies": {
+    "@google/clasp": "3.4.1"
+  }
+}

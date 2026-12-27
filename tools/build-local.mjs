@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-const source = new URL('../apps-script/', import.meta.url);
+const source = new URL('../src/', import.meta.url);
 const target = new URL('../.local/', import.meta.url);
 
 export function assembleIndex() {

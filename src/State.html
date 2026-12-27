@@ -16,8 +16,9 @@ const CORRUPT_STATE = 'Сохранённые данные повреждены 
 const Store = {
   load: async function () {
     if (GAS) {
+      const options = await Access.loadOptions();
       const response = await new Promise(function (resolve, reject) {
-        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiLoadState();
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiLoadState(options);
       });
       let data;
       try { data = JSON.parse(response); } catch (e) { throw new Error('Сервер вернул нечитаемый ответ. Проверьте, что в проекте актуальный Code.gs.'); }
@@ -37,6 +38,7 @@ const Store = {
       const payload = JSON.parse(json);
       payload._sync = {
         baseRev: Sync.getRev(),
+        invite: Access.inviteId(),
         ops: sentOps,
         actor: Sync.actor(),
         presence: Sync.presence()
@@ -51,7 +53,10 @@ const Store = {
       if (Array.isArray(res.conflicts) && res.conflicts.length) {
         res.conflicts.forEach(function (c) { Sync.addConflict(c); });
       }
-      handleSyncPayload(res, sentOps);
+      if (res.workspace && dirty && res.fullState) {
+        // Во время записи появились новые правки. Синхронизируемся после их отправки.
+        Access.update(res.workspace);
+      } else handleSyncPayload(res, sentOps);
       return;
     }
     localStorage.setItem('tripper.v1', json);
@@ -63,6 +68,7 @@ const Store = {
     const response = await new Promise(function (resolve, reject) {
       google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiPoll(JSON.stringify({
         baseRev: Sync.getRev(),
+        invite: Access.inviteId(),
         presence: Sync.presence()
       }));
     });
@@ -73,6 +79,8 @@ const Store = {
 /* ---------- Применение входящих изменений от других участников ---------- */
 function handleSyncPayload(res, justSentOps) {
   if (!res || typeof res !== 'object') return;
+  if (res.workspace && res.rev < Sync.getRev()) return;
+  Access.update(res.workspace);
   if (typeof res.rev === 'number') Sync.setRev(res.rev);
   if (Array.isArray(res.presence)) Sync.setOnlineUsers(res.presence, true);
 
@@ -187,10 +195,11 @@ function schedulePoll(immediate) {
   }, immediate ? 500 : Sync.POLL_MS);
 }
 async function pollNow() {
-  if (!HAS_GAS_POLL || polling || document.hidden) return;
+  if (!HAS_GAS_POLL || polling || document.hidden || (Access.enabled() && (saving || dirty))) return;
   polling = true;
   try {
     const res = await Store.poll();
+    if (Access.enabled() && (dirty || saving)) return;
     if (res && res.ok) handleSyncPayload(res);
   } catch (e) {
     // Сбой фонового опроса не ломает локальную работу и не перекрывает статус сохранения.

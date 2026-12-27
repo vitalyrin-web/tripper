@@ -17,7 +17,9 @@ const Trips = (function () {
     return '<div class="container"><div class="hero"><div><h1>Путешествия</h1><p>' +
       (trips.length ? trips.length + ' ' + plural(trips.length, 'поездка', 'поездки', 'поездок') + ' в плане' : 'Маршруты, карта, бюджет и сборы — в одном месте') +
       '</p></div><button class="btn" data-action="new-trip">' + icon('plus', 18) + ' Новое путешествие</button></div>' +
+      Access.invitation() +
       (trips.length ? '<div class="trips">' + trips.map(tripCard).join('') + '</div>' :
+        Access.invitation() ? '' :
         '<div class="card empty"><div style="font-size:40px">🧭</div><p>Пока пусто. Создайте первую поездку — добавляйте места по дням, отмечайте их на карте и следите за бюджетом.</p></div>') +
       '</div>';
   }
@@ -35,8 +37,11 @@ const Trips = (function () {
     const days = dayCount(t), places = (t.places || []).length, s = Budget.totals(t), packed = Packing.progress(t);
     const spent = Object.keys(s.byCat).reduce(function (a, k) { return a + s.byCat[k]; }, 0);
     const lastEdit = !compact && t.updatedBy ? '<div class="trip-last-edit">' + Sync.authorTag(t, 'Последняя правка') + '</div>' : '';
+    const guests = Sync.tripGuests(t.id);
     return '<div class="trip-hero' + (compact ? ' compact' : '') + '"><div class="cover" data-color="' + esc(t.color) + '" style="background:' + gradient(t.color) + '"><span class="cover-emoji">' + esc(t.emoji) + '</span></div><div class="info">' +
-      '<div><h1>' + esc(t.name) + '</h1><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Без города') + ' · ' + fmtRange(t.start, t.end) + '</div></div>' +
+      '<div><h1>' + esc(t.name) + '</h1><div class="dest">' + icon('pin', 14) + ' ' + esc(t.destination || 'Без города') + ' · ' + fmtRange(t.start, t.end) + '</div>' +
+      '<button class="trip-guests" data-action="open-presence" data-trip="' + esc(t.id) + '"' + (guests ? '' : ' hidden') + '>' +
+      icon('users', 14) + ' Онлайн <span class="guest-names">' + esc(guests) + '</span></button></div>' +
       '<div class="stats"><span class="stat">' + icon('calendar', 14) + ' ' + dayLabel(days) + (days > MAX_DAYS ? ' · В маршруте показаны первые ' + MAX_DAYS + ' дней' : '') + '</span><span class="stat">' + icon('map', 14) + ' ' + places + ' ' + plural(places, 'место', 'места', 'мест') + '</span><span class="stat">' + icon('wallet', 14) + ' ' + fmtMoney(spent, t.currency) + '</span>' +
       (packed.total ? Packing.stat(packed) : '') + '</div>' + lastEdit +
       '<div class="hero-acts"><button class="btn secondary sm" data-action="trip-activity" data-trip="' + esc(t.id) + '" title="Последние правки и участники онлайн">' + icon('users', 14) + ' <span class="hide-sm">Правки</span></button><button class="btn secondary sm" data-action="edit-trip">' + icon('settings', 14) + ' <span class="hide-sm">Настройки</span></button><button class="btn secondary sm icon" data-action="delete-trip" aria-label="Удалить поездку">' + icon('trash', 14) + '</button></div>' +

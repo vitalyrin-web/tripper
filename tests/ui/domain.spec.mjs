@@ -26,6 +26,44 @@ test('PK06 @P1 Проверка количества при редактиров
   await expect(page.locator('.cl-items li')).toHaveCount(2);
 });
 
+test('Отправка выбранного списка сборов в Markdown и Google Keep', async ({ page, stand }) => {
+  await page.addInitScript(() => {
+    navigator.share = async data => { window.sharedText = data.text; };
+  });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const checklists = [
+    { id: 'empty', name: 'Пустой', items: [] },
+    { id: 'list', name: 'В дорогу', items: [
+      { id: 'a', text: 'Паспорт' },
+      { id: 'b', text: 'Футболка [белая]', qty: 2 }
+    ] }
+  ];
+  await open(page, stand, { trips: [trip({ checklists })] }, 'packing');
+  const preview = page.getByLabel('Текст списка');
+  const share = page.getByRole('button', { name: 'Поделиться списком' });
+  await share.first().click();
+  await expect(preview).toHaveValue('# Пустой');
+  await page.keyboard.press('Escape');
+  await page.locator('[data-action=qty-inc]').last().click();
+  await page.locator('.cl-items label').last().click();
+  await saved(page);
+  const before = await snapshot(page);
+  await share.last().click();
+  const markdown = '# В дорогу\n\n- [ ] Паспорт\n- [x] Футболка \\[белая\\] × 3';
+  await expect(preview).toHaveValue(markdown);
+  await page.getByRole('button', { name: 'Скопировать' }).click();
+  await expect(page.getByText('Список скопирован')).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied.replace(/\r\n/g, '\n')).toBe(markdown);
+  await page.getByLabel('Формат', { exact: true }).selectOption('keep');
+  const keep = 'В дорогу\n\n☐ Паспорт\n☑ Футболка [белая] × 3';
+  await expect(preview).toHaveValue(keep);
+  await expect(page.getByRole('link', { name: 'Открыть Google Keep' })).toHaveAttribute('href', 'https://keep.google.com/');
+  await page.getByRole('button', { name: 'Поделиться', exact: true }).click();
+  expect(await page.evaluate(() => window.sharedText)).toBe(keep);
+  expect(await snapshot(page)).toEqual(before);
+});
+
 test('BU05 @P1 Суммы и доли семи категорий в бюджете', async ({ page, stand }) => {
   const categories = ['flight', 'stay', 'food', 'transport', 'activities', 'shopping', 'other'];
   const expenses = categories.map(category => ({ id: category, name: category, amount: 100, category }));

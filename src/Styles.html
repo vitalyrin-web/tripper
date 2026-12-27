@@ -134,6 +134,16 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical;min-height:76px}
 .side a:hover{background:var(--card);color:var(--primary)}
 .side a.active{background:var(--primary-l);color:var(--primary);font-weight:700}
 .side a.active svg{stroke-width:2.4}
+#access-notifications:empty{display:none}
+#access-notifications .btn{color:var(--primary);padding:0 6px;gap:4px}
+.access-panel,.invite-card{margin-bottom:16px}
+.access-panel h3,.invite-card h3{margin:0 0 12px}
+.access-row,.access-link,.access-panel .btns,.invite-card .btns{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.access-row{width:100%;justify-content:space-between;padding:14px 0;border-top:1px solid var(--border)}
+.access-row>div{min-width:0}
+.access-link input{flex:1;min-width:160px}
+.request-list .access-row{display:block}
+@media(max-width:480px){.side:has(a[href$="/access"]) a{font-size:10px}}
 @media(max-width:900px){
   .layout{grid-template-columns:minmax(0,1fr)}
   .side{position:fixed;top:auto;left:0;right:0;bottom:0;z-index:1000;background:#fff;border-top:1px solid var(--border);flex-direction:row;justify-content:space-around;padding:5px 6px calc(5px + env(safe-area-inset-bottom));box-shadow:0 -4px 18px rgba(20,47,67,.06)}
@@ -424,6 +434,8 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical;min-height:76px}
 .cl-head .btn,.cl-items li>.btn,.cl-add .btn{flex:none}
 @media(max-width:480px){
   .checklist{padding:14px 12px}
+  .cl-head{gap:4px}
+  .cl-head .btn.sm.icon{width:36px;height:40px}
   .cl-items li label{gap:6px}
   .cl-add input[name=text]{font-size:16px;padding:0 8px}
 }
@@ -456,6 +468,11 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical;min-height:76px}
 .author-time{white-space:nowrap}
 .trip-author{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border)}
 .trip-last-edit{margin-top:-6px}
+.trip-hero .info>div:first-child{min-width:0;max-width:100%}
+.trip-guests{display:flex;align-items:center;gap:6px;max-width:100%;margin-top:8px;padding:0;color:var(--primary);font-size:14px;font-weight:600;text-align:left}
+.trip-guests svg{flex:none}
+.guest-names{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--soft)}
+.trip-guests:hover .guest-names{text-decoration:underline}
 .cl-author{margin-top:2px}
 .card-foot{margin-top:12px;padding-top:8px;border-top:1px dashed var(--border)}
 .note-author{margin-top:6px;display:flex;justify-content:flex-end}
@@ -499,7 +516,7 @@ textarea.input{height:auto;padding:10px 12px;resize:vertical;min-height:76px}
 }
 @media print{
   .topbar,.side,.hero-acts,.acts,.map-panel,.map-search,.map-tools,.cl-add,#toast-root,.presence-bar,
-  .trip-last-edit,.trip-author,.author-tag,.cl-author,.card-foot,.note-author,.conflict-box,
+  .trip-guests,.trip-last-edit,.trip-author,.author-tag,.cl-author,.card-foot,.note-author,.conflict-box,
   .section-head .btn,.day-head .btn,.item .handle,.checklist .btn,.qty-input,.trip-hero .cover{display:none!important}
   body{background:#fff}
   .container{max-width:none;padding:0}

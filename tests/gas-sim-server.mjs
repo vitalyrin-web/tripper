@@ -1,6 +1,6 @@
 // Mimics how Apps Script hosts a web app: an outer wrapper page on one origin embeds the
 // app on another origin in a sandboxed iframe, google.script.run is injected before the app
-// code runs, and the REAL apps-script/Code.gs runs against in-memory mocks of SpreadsheetApp,
+// code runs, and the REAL src/Code.gs runs against in-memory mocks of SpreadsheetApp,
 // LockService, CacheService, PropertiesService, ScriptApp, and Session.
 //
 // Usage: node tests/gas-sim-server.mjs <port> [appOriginBase]
@@ -11,14 +11,17 @@ import http from 'node:http';
 import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 import { assembleIndex } from '../tools/build-local.mjs';
+import { googleIdentity } from './gas-identity.mjs';
 
-const codeGsSrc = fs.readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
+const codeGsSrc = fs.readFileSync(new URL('../src/Code.gs', import.meta.url), 'utf8');
+const workspaceSrc = fs.readFileSync(new URL('../src/Workspace.gs', import.meta.url), 'utf8');
 
 function createGasBackend() {
   let lock = null;
   let failSaves = false;
   let failFlush = false;
-  let activeUserEmail = '';
+  let activeUserEmail = 'user@example.com';
+  const identity = googleIdentity(() => activeUserEmail);
   let clockOffsetMs = 0;
   const cache = new Map();
   const scriptProps = {};
@@ -63,6 +66,11 @@ function createGasBackend() {
 
   const spreadsheets = [];
   const ssProto = {
+    getOwner() { return { getEmail: () => this.owner }; },
+    addEditor(email) { this.members[email] = 'editor'; },
+    addViewer(email) { this.members[email] = 'viewer'; },
+    removeEditor(email) { delete this.members[email]; },
+    removeViewer(email) { delete this.members[email]; },
     getId() { return this.id; },
     getSheetByName(n) { return this.sheets.find((s) => s.name === n) || null; },
     insertSheet(n) {
@@ -88,6 +96,9 @@ function createGasBackend() {
     PropertiesService: {
       getScriptProperties: () => ({
         getProperty: (k) => scriptProps[k] || null,
+        getProperties: () => ({ ...scriptProps }),
+        setProperties: values => Object.assign(scriptProps, values),
+        deleteProperty: key => delete scriptProps[key],
         setProperty: (k, v) => { scriptProps[k] = v; }
       })
     },
@@ -119,18 +130,21 @@ function createGasBackend() {
         if (failFlush) throw new Error('simulated flush failure');
       },
       create(name) {
-        const ss = Object.assign({ id: 'ss_' + spreadsheets.length, sheets: [], _name: name }, ssProto);
+        const ss = Object.assign({ id: 'ss_' + spreadsheets.length, sheets: [], _name: name, owner: activeUserEmail, members: {} }, ssProto);
         const first = ss.insertSheet('Sheet1');
         first._parent = ss;
         spreadsheets.push(ss);
         return ss;
       },
       openById(id) {
-        return spreadsheets.find((s) => s.id === id) || null;
+        const ss = spreadsheets.find((s) => s.id === id);
+        if (ss && ss.owner !== activeUserEmail && !ss.members[activeUserEmail]) throw new Error('access denied');
+        return ss || null;
       }
     },
-    ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/SIM/exec' }) },
-    Session: { getActiveUser: () => ({ getEmail: () => activeUserEmail }) },
+    ScriptApp: { getIdentityToken: identity.getIdentityToken, getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/SIM/exec' }) },
+    Session: identity.Session,
+    Utilities: { ...identity.Utilities, getUuid: () => 'invite-' + spreadsheets.length },
     HtmlService: {
       XFrameOptionsMode: { ALLOWALL: 'ALLOWALL' },
       createTemplateFromFile() { throw new Error('not used in sim'); },
@@ -143,6 +157,7 @@ function createGasBackend() {
 
   vm.createContext(sandbox);
   vm.runInContext(codeGsSrc, sandbox, { filename: 'Code.gs' });
+  vm.runInContext(workspaceSrc, sandbox, { filename: 'Workspace.gs' });
 
   return {
     stats,
@@ -159,18 +174,23 @@ function createGasBackend() {
     advanceClock(ms) { clockOffsetMs += Number(ms) || 0; },
     apiLoadState(arg, email) {
       stats.load++;
-      activeUserEmail = email || '';
+      activeUserEmail = email;
       if (failSaves) throw new Error('mock backend outage');
       return sandbox.apiLoadState(arg);
     },
-    apiSaveState(arg) {
+    apiSaveState(arg, email) {
       stats.save++;
+      activeUserEmail = email;
       if (failSaves) throw new Error('mock backend outage');
       return sandbox.apiSaveState(arg);
     },
+    apiAccess(arg, email) {
+      activeUserEmail = email;
+      return sandbox.apiAccess(arg);
+    },
     apiPoll(arg, email) {
       stats.poll++;
-      activeUserEmail = email || '';
+      activeUserEmail = email;
       // Poll remains quiet during simulated save outages so save-retry tests don't see spurious poll 500s.
       if (failSaves) return JSON.stringify({ ok: true, changed: false, rev: 0, remoteOps: [], presence: [] });
       return sandbox.apiPoll(arg);
@@ -209,6 +229,7 @@ function buildInner(userEmail) {
     Runner.prototype.apiLoadState = function (arg) { call(this, 'load', arg == null ? '' : arg); };
     Runner.prototype.apiSaveState = function (json) { call(this, 'save', json); };
     Runner.prototype.apiPoll = function (arg) { call(this, 'poll', arg == null ? '' : arg); };
+    Runner.prototype.apiAccess = function (arg) { call(this, 'access', arg); };
     return new Runner();
   })() } };
 })();
@@ -218,8 +239,8 @@ function buildInner(userEmail) {
   return inner;
 }
 
-function wrapper(appBase, userEmail) {
-  const qs = userEmail ? '&user=' + encodeURIComponent(userEmail) : '';
+function wrapper(appBase, userEmail, invite) {
+  const qs = (userEmail ? '&user=' + encodeURIComponent(userEmail) : '') + (invite ? '&trip=' + encodeURIComponent(invite) : '');
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Tripper (simulated Apps Script)</title>
 <style>html,body{margin:0;height:100%;background:#f3f4f5}iframe{border:0;width:100vw;height:100vh;display:block}</style></head>
 <body><iframe src="${appBase}/echo?user_content_key=sim${qs}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-top-navigation-by-user-activation allow-downloads allow-modals allow-popups-to-escape-sandbox"></iframe></body></html>`;
@@ -243,7 +264,14 @@ export function createSimulator(origin) {
     if (url.pathname.startsWith('/_api/')) {
       if (req.method !== 'POST') return send(405, 'text/plain', 'POST required');
       const body = await readBody(req);
-      const userEmail = url.searchParams.get('user') || '';
+      const userEmail = url.searchParams.get('user') || 'user@example.com';
+      if (url.pathname === '/_api/access') {
+        try {
+          return send(200, 'text/plain', backend.apiAccess(body, userEmail));
+        } catch (e) {
+          return send(500, 'text/plain', e.message);
+        }
+      }
       if (url.pathname === '/_api/load') {
         try {
           return send(200, 'text/plain', backend.apiLoadState(body || undefined, userEmail));
@@ -253,7 +281,7 @@ export function createSimulator(origin) {
       }
       if (url.pathname === '/_api/save') {
         try {
-          return send(200, 'text/plain', backend.apiSaveState(body));
+          return send(200, 'text/plain', backend.apiSaveState(body, userEmail));
         } catch (e) {
           return send(500, 'text/plain', String(e && e.message ? e.message : e));
         }
@@ -283,7 +311,7 @@ export function createSimulator(origin) {
     if (url.pathname === '/favicon.ico') return send(204, 'text/plain', '');
     const userEmail = url.searchParams.get('user') || '';
     if (url.pathname === '/echo') return send(200, 'text/html; charset=utf-8', buildInner(userEmail));
-    if (url.pathname === '/exec' || url.pathname === '/') return send(200, 'text/html; charset=utf-8', wrapper(appBase, userEmail));
+    if (url.pathname === '/exec' || url.pathname === '/') return send(200, 'text/html; charset=utf-8', wrapper(appBase, userEmail, url.searchParams.get('trip')));
     return send(404, 'text/html', '<h2>404</h2>');
   });
 }

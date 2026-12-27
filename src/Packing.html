@@ -67,6 +67,7 @@ const Packing = (function () {
     const { done, total } = checklistProgress(cl);
     const author = cl.updatedBy ? '<div class="cl-author">' + Sync.authorTag(cl, 'Изменено') + '</div>' : '';
     return '<div class="card checklist" data-cl="' + cl.id + '"><div class="cl-head"><h3>' + esc(cl.name) + '</h3><span class="muted small" title="Собрано ' + done + ' из ' + total + '">' + done + '/' + total + '</span>' +
+      '<button class="btn ghost sm icon" data-action="share-checklist" data-id="' + cl.id + '" title="Поделиться списком" aria-label="Поделиться списком">' + icon('share', 16) + '</button>' +
       '<button class="btn ghost sm icon" data-action="rename-checklist" data-id="' + cl.id + '" title="Переименовать список" aria-label="Переименовать список">' + icon('edit', 14) + '</button>' +
       '<button class="btn ghost sm icon danger" data-action="delete-checklist" data-id="' + cl.id + '" aria-label="Удалить список" title="Удалить список">' + icon('trash', 14) + '</button></div>' + author +
       '<div class="progress"><div style="width:' + (total ? done / total * 100 : 0) + '%"></div></div>' +
@@ -196,6 +197,60 @@ const Packing = (function () {
     updatePackingProgress(t, cl, group.closest('li'));
   }
 
+  function checklistText(cl, markdown) {
+    function line(text) {
+      const value = text.replace(/[\r\n]+/g, ' ').trim();
+      return markdown ? value.replace(/[\\`*_\[\]<>~&]/g, '\\$&') : value;
+    }
+    const title = (markdown ? '# ' : '') + line(cl.name);
+    const items = cl.items.map(function (item) {
+      const mark = markdown ? (item.done ? '- [x] ' : '- [ ] ') : (item.done ? '☑ ' : '☐ ');
+      return mark + line(item.text) + (item.qty > 1 ? ' × ' + item.qty : '');
+    });
+    return items.length ? title + '\n\n' + items.join('\n') : title;
+  }
+
+  function shareChecklist(cl) {
+    const texts = { markdown: checklistText(cl, true), keep: checklistText(cl, false) };
+    const canShare = typeof navigator.share === 'function' &&
+      (!navigator.canShare || navigator.canShare({ text: texts.markdown }));
+    openModal('Поделиться списком',
+      '<div class="field"><label for="share-format">Формат</label>' +
+      '<select class="input" id="share-format"><option value="markdown">Markdown</option><option value="keep">Google Keep</option></select></div>' +
+      '<div class="field"><textarea class="input" id="share-text" rows="7" readonly aria-label="Текст списка"></textarea></div>' +
+      '<p class="small muted" id="keep-hint" hidden>' + (canShare ? 'Выберите Google Keep в меню «Поделиться» или скопируйте текст и вставьте его в новую заметку.' : 'Скопируйте текст и вставьте его в новую заметку Google Keep.') + '</p>' +
+      '<div class="m-foot"><a class="btn secondary" id="keep-link" href="https://keep.google.com/" target="_blank" rel="noopener noreferrer" hidden>' + icon('external', 16) + ' Открыть Google Keep</a>' +
+      '<button class="btn secondary" id="copy-list">' + icon('copy', 16) + ' Скопировать</button>' +
+      (canShare ? '<button class="btn" id="share-list">' + icon('share', 16) + ' Поделиться</button>' : '') + '</div>');
+
+    const format = $('#share-format');
+    const preview = $('#share-text');
+    function updatePreview() {
+      preview.value = texts[format.value];
+      $('#keep-hint').hidden = $('#keep-link').hidden = format.value !== 'keep';
+    }
+    format.addEventListener('change', updatePreview);
+    updatePreview();
+    $('#copy-list').addEventListener('click', async function () {
+      try {
+        await copyText(preview.value);
+        toast('Список скопирован');
+      } catch (e) {
+        preview.select();
+        toast('Скопируйте выделенный текст вручную');
+      }
+    });
+    if (canShare) {
+      $('#share-list').addEventListener('click', async function () {
+        try {
+          await navigator.share({ text: preview.value });
+        } catch (e) {
+          if (e.name !== 'AbortError') toast('Отправка недоступна. Скопируйте текст списка');
+        }
+      });
+    }
+  }
+
   function openChecklistModal(cl) {
     const id = cl ? ' data-id="' + cl.id + '"' : '';
     openModal(cl ? 'Переименование списка' : 'Новый список',
@@ -209,6 +264,11 @@ const Packing = (function () {
 
   const actions = {
     'add-checklist': function () { openChecklistModal(); },
+    'share-checklist': function (el) {
+      const t = currentTrip();
+      const cl = t && t.checklists.find(function (x) { return x.id === el.dataset.id; });
+      if (cl) shareChecklist(cl);
+    },
     'rename-checklist': function (el) {
       const t = currentTrip();
       const cl = t && t.checklists.find(function (x) { return x.id === el.dataset.id; });

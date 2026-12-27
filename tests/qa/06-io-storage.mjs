@@ -4,6 +4,7 @@
 // Usage: node tests/qa/06-io-storage.mjs
 import fs from 'node:fs';
 import vm from 'node:vm';
+import { googleIdentity } from '../gas-identity.mjs';
 import { BASE, open, boot, finish, check, info, crash, click, fill, submit, go, sleep, shot, text, texts, exists, saved, reload, loaded, page, mkTrip, mkPlace } from './lib.mjs';
 
 const st = async () => JSON.parse(await saved());
@@ -330,16 +331,20 @@ try {
     }),
     getParent: () => ({ getUrl: () => 'https://docs.google.com/mock' })
   };
+  const identity = googleIdentity();
   const sandbox = {
+    Session: identity.Session,
+    Utilities: identity.Utilities,
     PropertiesService: { getScriptProperties: () => ({ getProperty: () => 'ss1', setProperty() {} }) },
     LockService: { getScriptLock: () => ({ waitLock() { calls.push('lock'); }, releaseLock() { calls.push('unlock'); } }) },
     SpreadsheetApp: { openById: () => ({ getSheetByName: () => sheet }), flush() { calls.push('flush'); } },
-    ScriptApp: { getService: () => ({ getUrl: () => '' }) },
+    ScriptApp: { getIdentityToken: identity.getIdentityToken, getService: () => ({ getUrl: () => '' }) },
     JSON, Date, String, Number, Error, Math
   };
   vm.createContext(sandbox);
-  const src = fs.readFileSync(new URL('../../apps-script/Code.gs', import.meta.url), 'utf8');
+  const src = fs.readFileSync(new URL('../../src/Code.gs', import.meta.url), 'utf8');
   vm.runInContext(src, sandbox, { filename: 'Code.gs' });
+  vm.runInContext(fs.readFileSync(new URL('../../src/Workspace.gs', import.meta.url), 'utf8'), sandbox, { filename: 'Workspace.gs' });
   const resp = JSON.parse(sandbox.apiLoadState());
   check('BE-1', 'повреждённый лист возвращает ошибку чтения', resp.state === null && /повреждены/i.test(resp.error), 'state=null и error', JSON.stringify(resp));
   sandbox.apiSaveState('{"trips":[]}');

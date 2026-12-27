@@ -53,7 +53,7 @@ try {
   await page.goto(base);
   await sleep(3000);
   const calls = await page.evaluate(`window.__gasCalls`);
-  check('loads state through google.script.run', calls.some((c) => c.name === 'apiLoadState' && c.type === 'undefined'), JSON.stringify(calls));
+  check('loads state through google.script.run', calls.some((c) => c.name === 'apiLoadState' && c.type === 'string'), JSON.stringify(calls));
   check('seeds sample and saves a JSON string', calls.some((c) => c.name === 'apiSaveState' && c.type === 'string' && c.len > 1000), 'calls=' + calls.length);
   check('no backend errors', (await page.evaluate(`window.__gasErrors.length`)) === 0, JSON.stringify(await page.evaluate(`window.__gasErrors`)));
   check('meta from backend reaches the menu', (await page.evaluate(`document.querySelector('.menu')?.textContent`)).includes('Открыть таблицу данных'));

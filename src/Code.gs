@@ -24,10 +24,10 @@ var MAX_SYNC_OPS = 250;
 var LOAD_OPS_LIMIT = 50;
 var CACHE_REV_KEY = 'TRIPPER_REV_V1';
 var CACHE_REV_TTL = 21600;
-var CACHE_PRESENCE_KEY = 'TRIPPER_PRESENCE_V1';
+var CACHE_PRESENCE_KEY = 'TRIPPER_PRESENCE_V2';
 var CACHE_PRESENCE_TTL = 300;
 var PRESENCE_TTL_MS = 45000;
-var ALLOWED_TABS = { home: 1, itinerary: 1, map: 1, budget: 1, packing: 1, bookings: 1, notes: 1 };
+var ALLOWED_TABS = { home: 1, itinerary: 1, map: 1, budget: 1, packing: 1, bookings: 1, notes: 1, access: 1 };
 var ALLOWED_PATCH_FIELDS = {
   'trip.update': { name: 1, destination: 1, start: 1, end: 1, currency: 1, budget: 1, color: 1, emoji: 1, center: 1 },
   'place.update': { name: 1, address: 1, category: 1, day: 1, time: 1, lat: 1, lng: 1, cost: 1, currency: 1, url: 1, notes: 1, order: 1 },
@@ -42,6 +42,8 @@ var ALLOWED_PATCH_FIELDS = {
  * безликая страница ошибки Google.
  */
 function doGet(e) {
+  ScriptApp.requireAllScopes(ScriptApp.AuthMode.FULL);
+  requireGoogleUser_();
   if (e && e.parameter && e.parameter.diag === '1') {
     return diagnostics_();
   }
@@ -56,7 +58,7 @@ function doGet(e) {
       '<h2 style="color:#e23e57">Tripper: не удалось открыть интерфейс</h2>' +
       '<p>Проверьте шаблон <b>Index</b> и все HTML-файлы, которые он подключает.</p>' +
       '<p>В редакторе Apps Script создайте отсутствующие файлы через «+» → «HTML». ' +
-      'Скопируйте содержимое одноимённых файлов из папки apps-script.</p>' +
+      'Скопируйте содержимое одноимённых файлов из папки src.</p>' +
       '<p>Технические детали:</p>' +
       '<pre style="background:#f3f4f5;padding:12px;border-radius:8px;white-space:pre-wrap">' +
       escapeHtml_(String(err && err.message ? err.message : err)) + '</pre>' +
@@ -96,6 +98,7 @@ function diagnostics_() {
       return 'найден';
     }),
     'Таблица данных: ' + safe_(function () {
+      if (workspaceEnabled_()) return 'отдельная для каждой поездки';
       var sheet = getStateSheet_();
       return sheet ? 'создана — ' + sheet.getParent().getUrl() : 'ещё не создана (появится при первом открытии)';
     }),
@@ -183,8 +186,14 @@ function stateFromRows_(rows) {
  * google.script.run для вложенных объектов.
  */
 function apiLoadState(optJson) {
+  var user = requireGoogleUser_();
   var req = parseOptionalJson_(optJson);
-  if (req && req.presence) touchPresence_(req.presence);
+  if ((req && req.workspace) || workspaceEnabled_()) {
+    return withStateLock_(function () {
+      return JSON.stringify(loadWorkspace_(user, req || {}));
+    });
+  }
+  if (req && req.presence) touchPresence_(req.presence, user);
 
   return withStateLock_(function () {
     var sheet = getStateSheet_();
@@ -194,7 +203,7 @@ function apiLoadState(optJson) {
       ops: [],
       meta: getMeta_(sheet),
       presence: readPresence_(),
-      user: { email: getActiveUserEmail_() },
+      user: user,
       access: resolveAccess_(req)
     };
     if (sheet) {
@@ -223,8 +232,12 @@ function apiLoadState(optJson) {
  * и LockService вообще не задействуются.
  */
 function apiPoll(optJson) {
+  var user = requireGoogleUser_();
   var req = parseOptionalJson_(optJson) || {};
-  if (req.presence) touchPresence_(req.presence);
+  if (workspaceEnabled_()) {
+    return withStateLock_(function () { return JSON.stringify(loadWorkspace_(user, req)); });
+  }
+  if (req.presence) touchPresence_(req.presence, user);
   var presenceList = readPresence_();
   var baseRev = Math.max(0, Number(req.baseRev) || 0);
   var cachedRev = getCachedRev_();
@@ -265,6 +278,7 @@ function apiPoll(optJson) {
  *   под LockService, не перезатирая чужие изменения, и возвращает пропущенные операции.
  */
 function apiSaveState(json) {
+  var user = requireGoogleUser_();
   if (typeof json !== 'string') {
     throw new Error('Ожидается JSON-строка состояния.');
   }
@@ -277,10 +291,13 @@ function apiSaveState(json) {
     ? payload._sync
     : null;
 
+  if (workspaceEnabled_()) {
+    return withStateLock_(function () { return JSON.stringify(saveWorkspace_(user, sync)); });
+  }
   checkWriteAccess_(sync);
 
   if (sync && Array.isArray(sync.ops)) {
-    return applySyncRequest_(sync);
+    return applySyncRequest_(sync, user);
   }
 
   // Классическая полная запись состояния (без _sync).
@@ -288,6 +305,7 @@ function apiSaveState(json) {
   var rows = encodeStateRows_(payload, updatedAt);
   var chunks = rows.length - 1;
   var result = withStateLock_(function () {
+    if (workspaceEnabled_()) throw new Error('Обновите вкладку Tripper перед сохранением.');
     var sheet = getStateSheet_();
     var ss = sheet ? sheet.getParent() : null;
     var hasSyncSheet = !!getSyncSheet_(ss);
@@ -310,12 +328,13 @@ function apiSaveState(json) {
   return JSON.stringify(result);
 }
 
-function applySyncRequest_(sync) {
-  if (sync.presence) touchPresence_(sync.presence);
+function applySyncRequest_(sync, user) {
+  if (sync.presence) touchPresence_(sync.presence, user);
   var baseRev = Math.max(0, Number(sync.baseRev) || 0);
   var incomingOps = sync.ops.filter(isValidOp_);
 
   return withStateLock_(function () {
+    if (workspaceEnabled_()) throw new Error('Обновите вкладку Tripper перед сохранением.');
     var sheet = getStateSheet_();
     var ss = sheet ? sheet.getParent() : null;
     var currentState = null;
@@ -1028,7 +1047,9 @@ function applyOperation_(state, op) {
  * и возвращает её URL. Можно запустить после первой авторизации.
  */
 function getSpreadsheetUrl() {
+  requireGoogleUser_();
   return withStateLock_(function () {
+    if (workspaceEnabled_()) throw new Error('Откройте таблицу нужной поездки во вкладке «Доступы».');
     var sheet = getStateSheet_() || writeStateRows_(null, [STATE_HEADER]);
     return sheet.getParent().getUrl();
   });
@@ -1191,26 +1212,50 @@ function setCachedRev_(rev) {
   } catch (e) { /* кэш необязателен */ }
 }
 
-function getActiveUserEmail_() {
+// Google выдаёт токен текущего пользователя на сервере. В браузер передаём только поля профиля.
+function requireGoogleUser_() {
+  var email = '';
+  var profile = {};
   try {
-    if (typeof Session !== 'undefined' && Session.getActiveUser) {
-      return String(Session.getActiveUser().getEmail() || '');
+    email = Session.getActiveUser().getEmail().trim().toLowerCase();
+  } catch (e) { /* Адрес может быть доступен только в токене Google. */ }
+  try {
+    var token = ScriptApp.getIdentityToken();
+    if (token) {
+      var payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (payload.length % 4) payload += '=';
+      var bytes = Utilities.base64Decode(payload);
+      profile = JSON.parse(Utilities.newBlob(bytes).getDataAsString('UTF-8'));
     }
-  } catch (e) { /* анонимный доступ */ }
-  return '';
+  } catch (e) { /* Для входа достаточно адреса из сессии Google. */ }
+
+  var tokenEmail = String(profile.email || '').trim().toLowerCase();
+  if (email && tokenEmail && email !== tokenEmail) {
+    throw new Error('Аккаунты Google в сессии и профиле различаются. Откройте Tripper с одним аккаунтом.');
+  }
+  // В режиме USER_ACCESSING Google выдаёт токен посетителя приложения.
+  if (!email && (profile.email_verified === true || profile.email_verified === 'true')) email = tokenEmail;
+  if (!email) {
+    throw new Error('Google не передал адрес электронной почты. Откройте Tripper через аккаунт Google и разрешите доступ к адресу.');
+  }
+  var id = /^[a-zA-Z0-9_-]{1,60}$/.test(profile.sub) ? 'g_' + profile.sub : '';
+  if (!id) {
+    // Временный ключ привязан к пользователю и проекту, адрес не попадает в идентификатор правок.
+    id = 'u_' + Session.getTemporaryActiveUserKey().slice(0, 60);
+  }
+  return { id: id, name: String(profile.name || '').trim(), email: email };
 }
 
-function sanitizePresenceEntry_(raw) {
+function sanitizePresenceEntry_(raw, user) {
   if (!raw || typeof raw !== 'object') return null;
-  var actor = sanitizeActor_(raw);
-  if (actor.id === 'anon') return null;
+  var actor = sanitizeActor_({ id: user.id, name: user.name || user.email, color: raw.color });
   var tripId = typeof raw.tripId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(raw.tripId) ? raw.tripId : null;
   var tab = typeof raw.tab === 'string' && Object.prototype.hasOwnProperty.call(ALLOWED_TABS, raw.tab) ? raw.tab : 'home';
-  return { id: actor.id, name: actor.name, color: actor.color, tripId: tripId, tab: tab, at: Date.now() };
+  return { id: user.id, name: user.name || user.email, email: user.email, color: actor.color, tripId: tripId, tab: tab, at: Date.now() };
 }
 
-function touchPresence_(raw) {
-  var entry = sanitizePresenceEntry_(raw);
+function touchPresence_(raw, user) {
+  var entry = sanitizePresenceEntry_(raw, user);
   var cache = getScriptCache_();
   if (!entry || !cache) return;
   try {
@@ -1247,6 +1292,7 @@ function readPresence_() {
         list.push({
           id: item.id,
           name: item.name,
+          email: item.email,
           color: item.color,
           tripId: item.tripId || null,
           tab: item.tab || 'home',

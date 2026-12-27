@@ -65,6 +65,10 @@ for (const width of [320, 390]) {
     await saved(page);
     await expect(page.locator('.cl-head')).toContainText('0/1');
     await expect(page.locator('.cl-text')).toHaveText('Паспорт');
+    await page.getByRole('button', { name: 'Поделиться списком' }).tap();
+    await page.getByLabel('Формат', { exact: true }).selectOption('keep');
+    await expect(page.getByLabel('Текст списка')).toHaveValue(checklists[0].name + '\n\n☐ Паспорт');
+    await expect(page.getByRole('link', { name: 'Открыть Google Keep' })).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width + 1);
   });
 }

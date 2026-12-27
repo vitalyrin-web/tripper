@@ -1,0 +1,121 @@
+<script>
+'use strict';
+const Access = (function () {
+  let workspace = null;
+  let inviteId = '';
+  const roles = { owner: 'Владелец', editor: 'Редактор', viewer: 'Просмотр' };
+
+  async function loadOptions() {
+    const params = google.script.url && typeof google.script.url.getLocation === 'function'
+      ? await new Promise(resolve => google.script.url.getLocation(loc => resolve(loc.parameter)))
+      : Object.fromEntries(new URLSearchParams(location.search));
+    inviteId = params.trip || '';
+    return JSON.stringify({ workspace: true, invite: inviteId });
+  }
+
+  function update(next) {
+    if (!next) return;
+    const previous = workspace;
+    workspace = next;
+    if (previous && next.requests.some(r => !previous.requests.some(p => p.tripId === r.tripId && p.email === r.email))) {
+      toast('Новый запрос доступа к поездке');
+    }
+    const bar = $('#access-notifications');
+    if (bar) bar.innerHTML = notifications();
+    if (previous && JSON.stringify(previous) !== JSON.stringify(next)) {
+      if (route.tab === 'access' && currentTrip() && next.access[route.tripId]) {
+        $('.layout>main').innerHTML = render(currentTrip());
+      }
+      if ($('.request-list')) showNotifications();
+      if ($('.invite-card')) $('.invite-card').outerHTML = invitation();
+    }
+  }
+
+  function notifications() {
+    const count = workspace && workspace.requests.length;
+    return count ? '<button class="btn ghost sm" data-action="access-notifications" aria-label="Запросы доступа (' + count + ')" title="Запросы доступа">' +
+      icon('bell', 17) + ' ' + count + '</button>' : '';
+  }
+  function showNotifications() {
+    const rows = workspace.requests.map(function (r) {
+      const t = state.trips.find(t => t.id === r.tripId);
+      return '<button class="linklike access-row" data-action="access-open" data-id="' + esc(r.tripId) + '">' +
+        '<strong>' + esc(t ? t.name : 'Поездка') + '</strong> · ' + esc(r.name || r.email) +
+        '<div class="small muted">' + esc(r.email) + ' · ' + roles[r.role] + '</div></button>';
+    });
+    openModal('Запросы доступа', '<div class="request-list">' + (rows.join('') || 'Все запросы обработаны') + '</div>');
+  }
+
+  function invitation() {
+    if (!workspace || !workspace.invite) return '';
+    const invite = workspace.invite;
+    return '<div class="card pad invite-card"><h3>Доступ к поездке «' + esc(invite.name) + '»</h3>' +
+      (invite.pending ? '<p>Запрос отправлен. После одобрения поездка появится в списке.</p>' :
+        '<p>Выберите, какой доступ запросить у владельца поездки.</p><div class="btns">' +
+        '<button class="btn secondary" data-action="access-request" data-role="viewer">Запросить просмотр</button>' +
+        '<button class="btn" data-action="access-request" data-role="editor">Запросить редактирование</button></div>') + '</div>';
+  }
+
+  function permission(id) { return workspace && workspace.access[id]; }
+  function canEdit(id) {
+    const access = permission(id);
+    return !access || access.role !== 'viewer';
+  }
+  function render(t) {
+    const access = permission(t.id);
+    if (!access) return '';
+    const owner = access.role === 'owner';
+    const requests = workspace.requests.filter(r => r.tripId === t.id);
+    const link = meta.serviceUrl + '?trip=' + encodeURIComponent(access.invite);
+    function row(member, pending) {
+      const label = member.name || member.email;
+      let actions = '';
+      if (owner && member.role !== 'owner') {
+        actions = '<div class="btns">' +
+          (pending || member.role !== 'viewer' ? '<button class="btn secondary sm" data-action="access-set" data-role="viewer">Просмотр</button>' : '') +
+          (pending || member.role !== 'editor' ? '<button class="btn sm" data-action="access-set" data-role="editor">Редактор</button>' : '') +
+          (pending ? '<button class="btn ghost sm danger" data-action="access-deny">Отклонить</button>' :
+            '<button class="btn ghost sm danger" data-action="access-set" data-role="remove">Отозвать</button>') + '</div>';
+      }
+      return '<div class="access-row" data-email="' + esc(member.email) + '"><div><strong>' + esc(label) + '</strong>' +
+        (label !== member.email ? '<div class="small muted">' + esc(member.email) + '</div>' : '') +
+        '<div class="small">' + (pending ? 'Запрашивает · ' : '') + roles[member.role] + '</div></div>' + actions + '</div>';
+    }
+    return '<div class="section-head"><h2>Доступы</h2><a class="btn secondary" href="' + esc(access.sheetUrl) + '" target="_blank" rel="noopener">Открыть таблицу</a></div>' +
+      (owner ? '<div class="card pad access-panel"><h3>Ссылка на поездку</h3><div class="access-link">' +
+        '<input class="input" aria-label="Ссылка на поездку" readonly value="' + esc(link) + '">' +
+        '<button class="btn" data-action="access-copy">' + icon('copy', 16) + ' Скопировать</button></div></div>' : '') +
+      (requests.length ? '<div class="card pad access-panel"><h3>Запросы доступа</h3>' + requests.map(r => row(r, true)).join('') + '</div>' : '') +
+      '<div class="card pad access-panel"><h3>Участники</h3>' + access.members.map(m => row(m, false)).join('') + '</div>';
+  }
+
+  async function send(el, kind) {
+    const request = kind === 'request';
+    const body = { kind: kind, tripId: request ? workspace.invite.id : route.tripId, role: el.dataset.role, invite: inviteId,
+      email: request ? '' : el.closest('[data-email]').dataset.email };
+    el.disabled = true;
+    try {
+      const response = await new Promise((resolve, reject) => {
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject).apiAccess(JSON.stringify(body));
+      });
+      handleSyncPayload(JSON.parse(response));
+      toast(request ? 'Запрос отправлен' : 'Доступы обновлены');
+    } catch (e) {
+      toast(e.message || 'Не удалось изменить доступ');
+    } finally { el.disabled = false; }
+  }
+  const actions = {
+    'access-notifications': showNotifications,
+    'access-open': function (el) { closeModal(); go('/trip/' + el.dataset.id + '/access'); },
+    'access-request': function (el) { send(el, 'request'); },
+    'access-deny': function (el) { send(el, 'deny'); },
+    'access-set': function (el) { send(el, 'set'); },
+    'access-copy': function () {
+      const field = $('.access-link input');
+      copyText(field.value).then(() => toast('Ссылка скопирована'), () => { field.select(); toast('Скопируйте выделенную ссылку'); });
+    }
+  };
+  return { loadOptions, update, render, actions, notifications, invitation, permission, canEdit,
+    enabled: () => !!workspace, inviteId: () => inviteId };
+})();
+</script>

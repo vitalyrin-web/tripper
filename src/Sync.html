@@ -57,7 +57,7 @@ const Sync = (function () {
 
   /* ---------- Личный профиль участника ---------- */
   let actor = loadActor();
-  let serverEmail = '';
+  let googleUser = null;
   let accessRole = 'editor';
 
   function makeActorId() {
@@ -68,32 +68,27 @@ const Sync = (function () {
     for (let i = 0; i < id.length; i++) h = ((h << 5) - h + id.charCodeAt(i)) | 0;
     return ACTOR_COLORS[Math.abs(h) % ACTOR_COLORS.length];
   }
-  function loadActor() {
+  function loadActor(id) {
     try {
-      const raw = localStorage.getItem(ACTOR_KEY);
+      const raw = localStorage.getItem(id ? ACTOR_KEY + '.' + id : ACTOR_KEY);
       if (raw) {
         const parsed = normalizeActor(JSON.parse(raw));
         if (parsed) return parsed;
       }
     } catch (e) { /* приватный режим */ }
-    const id = makeActorId();
-    return { id: id, name: 'Гость ' + id.slice(-4).toUpperCase(), color: colorForId(id), role: 'editor' };
+    const actorId = id || makeActorId();
+    const name = id ? googleUser.name || googleUser.email : 'Гость ' + actorId.slice(-4).toUpperCase();
+    return { id: actorId, name: name.slice(0, 40), color: colorForId(actorId), role: 'editor' };
   }
   function saveActor(next) {
     actor = normalizeActor(next, actor.color) || actor;
-    try { localStorage.setItem(ACTOR_KEY, JSON.stringify(actor)); } catch (e) { /* ignore */ }
+    const key = googleUser ? ACTOR_KEY + '.' + googleUser.id : ACTOR_KEY;
+    try { localStorage.setItem(key, JSON.stringify(actor)); } catch (e) { /* ignore */ }
     return actor;
   }
-  function applyServerUser(email) {
-    if (typeof email !== 'string' || !email.trim()) return;
-    serverEmail = email.trim();
-    try {
-      // Если пользователь ещё не выбирал имя вручную, подставляем имя из Google-аккаунта.
-      if (!localStorage.getItem(ACTOR_KEY)) {
-        const nice = cap(serverEmail.split('@')[0].replace(/[._-]+/g, ' ').trim()).slice(0, 40);
-        if (nice) saveActor({ id: actor.id, name: nice, color: actor.color, role: actor.role });
-      }
-    } catch (e) { /* ignore */ }
+  function applyServerUser(user) {
+    googleUser = user;
+    actor = loadActor(user.id);
   }
   function getActor() { return Object.assign({}, actor); }
   function getAccessRole() { return accessRole; }
@@ -108,7 +103,8 @@ const Sync = (function () {
     budget: 'Бюджет',
     packing: 'Сборы',
     bookings: 'Бронирования',
-    notes: 'Заметки'
+    notes: 'Заметки',
+    access: 'Доступы'
   };
 
   function myPresencePayload() {
@@ -132,10 +128,14 @@ const Sync = (function () {
       if (u.at && (now - Number(u.at)) > PRESENCE_TTL_MS) return;
       const tripId = validId(u.tripId) ? u.tripId : null;
       const tab = u.tab && Object.prototype.hasOwnProperty.call(TAB_LABELS, u.tab) ? u.tab : 'home';
-      map[a.id] = { id: a.id, name: a.name, color: a.color, tripId: tripId, tab: tab, at: u.at || now };
+      map[a.id] = { id: a.id, name: u.email ? u.name : a.name, email: u.email, color: a.color, tripId: tripId, tab: tab, at: u.at || now };
     });
     // Всегда включаем текущего пользователя, чтобы аватарка не мигала между опросами.
     const me = myPresencePayload();
+    if (googleUser) {
+      me.name = googleUser.name || googleUser.email;
+      me.email = googleUser.email;
+    }
     map[me.id] = Object.assign({}, me, { at: now });
     const prevIds = onlineUsers.map(function (u) { return u.id; }).sort().join(',');
     onlineUsers = Object.keys(map).map(function (k) { return map[k]; }).sort(function (a, b) {
@@ -175,15 +175,26 @@ const Sync = (function () {
     setOnlineUsers(Object.keys(map).map(function (k) { return map[k]; }), true);
   }
 
+  function tripGuests(tripId) {
+    const guests = onlineUsers.filter(function (u) { return u.tripId === tripId && u.id !== actor.id; });
+    const names = guests.slice(0, 3).map(function (u) { return u.name; }).join(', ');
+    return guests.length > 3 ? names + ' +' + (guests.length - 3) : names;
+  }
+
+  function avatarTitle(u, isMe) {
+    const place = u.tripId && TAB_LABELS[u.tab] ? TAB_LABELS[u.tab] : TAB_LABELS.home;
+    const email = u.email && u.email !== u.name ? ' · ' + u.email : '';
+    return u.name + (isMe ? ' (вы)' : '') + email + ' · ' + place;
+  }
+
   function presenceHtml() {
     const me = myPresencePayload();
     const shown = onlineUsers.slice(0, 5);
     const extra = Math.max(0, onlineUsers.length - shown.length);
     const avatars = shown.map(function (u) {
       const isMe = u.id === me.id;
-      const place = u.tripId && TAB_LABELS[u.tab] ? TAB_LABELS[u.tab] : TAB_LABELS.home;
-      const tip = (isMe ? u.name + ' (вы)' : u.name) + ' · ' + place;
-      return '<button type="button" class="avatar' + (isMe ? ' me' : '') + '" data-actor-id="' + esc(u.id) + '" data-action="edit-profile"' +
+      const tip = avatarTitle(u, isMe);
+      return '<button type="button" class="avatar' + (isMe ? ' me' : '') + '" data-actor-id="' + esc(u.id) + '" data-action="' + (isMe ? 'edit-profile' : 'open-presence') + '"' +
         ' style="background:' + esc(u.color) + '" title="' + esc(tip) + '" aria-label="' + esc(tip) + '">' +
         esc(initials(u.name)) + '<span class="online-dot"></span></button>';
     }).join('');
@@ -195,6 +206,13 @@ const Sync = (function () {
   function renderPresence() {
     const el = typeof document !== 'undefined' && $('#presence-bar');
     if (!el) return;
+    const guests = $('.trip-guests');
+    if (guests) {
+      const names = tripGuests(guests.dataset.trip);
+      const label = $('.guest-names', guests);
+      if (label.textContent !== names) label.textContent = names;
+      guests.hidden = !names;
+    }
     const next = presenceHtml();
     if (el._lastHtml === next) return;
     // Точечное обновление DOM: существующие кнопки участников (особенно активная в момент клика) не пересоздаются.
@@ -212,14 +230,13 @@ const Sync = (function () {
     const wanted = [];
     shown.forEach(function (u) {
       const isMe = u.id === me.id;
-      const place = u.tripId && TAB_LABELS[u.tab] ? TAB_LABELS[u.tab] : TAB_LABELS.home;
-      const tip = (isMe ? u.name + ' (вы)' : u.name) + ' · ' + place;
+      const tip = avatarTitle(u, isMe);
       let btn = existing[u.id];
       if (!btn) {
         btn = document.createElement('button');
         btn.type = 'button';
         btn.dataset.actorId = u.id;
-        btn.dataset.action = 'edit-profile';
+        btn.dataset.action = isMe ? 'edit-profile' : 'open-presence';
         btn.innerHTML = '<span class="online-dot"></span>';
       }
       btn.className = 'avatar' + (isMe ? ' me' : '');
@@ -986,6 +1003,7 @@ const Sync = (function () {
     updateSelfPresence: updateSelfPresence,
     mergeLocalPresence: mergeLocalPresence,
     onlineUsers: function () { return onlineUsers.slice(); },
+    tripGuests: tripGuests,
     presenceHtml: presenceHtml,
     renderPresence: renderPresence,
     stamp: stamp,

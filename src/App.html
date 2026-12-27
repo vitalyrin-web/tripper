@@ -4,7 +4,7 @@
 /* ---------- Верхняя панель ---------- */
 function menuHtml() {
   const t = currentTrip();
-  const sheetUrl = safeUrl(meta.sheetUrl);
+  const sheetUrl = safeUrl(Access.permission(t && t.id)?.sheetUrl || meta.sheetUrl);
   return '<div class="menu" id="menu" hidden>' +
     '<button data-action="export-json">' + icon('download', 16) + ' Экспорт JSON</button>' +
     '<button data-action="import-json">' + icon('upload', 16) + ' Импорт JSON</button>' +
@@ -22,6 +22,7 @@ function renderTopbar() {
     '<div class="crumb">' + (t ? esc(t.name) : '') + '</div>' +
     '<div class="save-status ' + saveState + '" id="save-status"><span class="dot"></span><span>' + esc(saveText) + '</span></div>' +
     '<div class="presence-bar" id="presence-bar">' + pHtml + '</div>' +
+    '<div id="access-notifications">' + Access.notifications() + '</div>' +
     '<div class="menu-wrap"><button class="btn ghost icon" data-action="toggle-menu" aria-label="Меню">' + icon('more', 20) + '</button>' + menuHtml() + '</div>';
   const bar = $('#presence-bar');
   if (bar) bar._lastHtml = pHtml;
@@ -39,7 +40,9 @@ function openProfileModal() {
     }).join('') +
     '</div></div>' +
     '<input type="hidden" name="color" value="' + esc(me.color) + '">' +
-    '<p class="muted small" style="margin-top:8px">Имя и цвет видны другим участникам в списке онлайн и в подписях последних правок.</p>' +
+    '<p class="muted small" style="margin-top:8px">' + (GAS
+      ? 'Это имя используется в подписях правок. В списке онлайн участники видят имя и почту вашего аккаунта Google.'
+      : 'Имя и цвет видны другим участникам в списке онлайн и в подписях последних правок.') + '</p>' +
     '<div class="m-foot"><button type="button" class="btn secondary" data-action="close-modal">Отмена</button><button class="btn" type="submit">Сохранить</button></div></form>');
   const inp = $('#modal-root input[name=name]');
   if (inp) inp.select();
@@ -79,6 +82,7 @@ function openPresenceModal() {
     return '<div class="presence-row">' +
       '<span class="avatar static" style="background:' + esc(u.color) + '">' + esc(Sync.initials(u.name)) + '</span>' +
       '<div class="main"><div class="name">' + esc(u.name) + (isMe ? ' <span class="muted small">(вы)</span>' : '') + '</div>' +
+      (u.email && u.email !== u.name ? '<div class="small">' + esc(u.email) + '</div>' : '') +
       '<div class="muted small">' + where + '</div></div>' + jump + '</div>';
   }).join('');
   openModal('Сейчас онлайн (' + users.length + ')',
@@ -152,12 +156,26 @@ function render() {
   const app = $('#app');
   const t = currentTrip();
   if (route.view === 'home' || !t) { app.innerHTML = Trips.home(); return; }
-  const tab = Object.hasOwn(views, route.tab) ? route.tab : 'itinerary';
+  const rights = Access.permission(t.id);
+  const tab = route.tab === 'access' && rights ? 'access' : Object.hasOwn(views, route.tab) ? route.tab : 'itinerary';
+  const navigation = rights ? tabs.concat([['access', 'Доступы', 'users', Access]]) : tabs;
+  const view = tab === 'access' ? Access : views[tab];
   app.innerHTML = '<div class="container ' + (tab === 'map' ? 'wide map-page' : '') + '">' + Trips.hero(t, tab === 'map') +
-    '<div class="layout"><nav class="side">' + tabs.map(function (x) {
+    '<div class="layout"><nav class="side">' + navigation.map(function (x) {
       return '<a href="#/trip/' + t.id + '/' + x[0] + '" class="' + (tab === x[0] ? 'active' : '') + '">' + icon(x[2], 20) + '<span>' + x[1] + '</span></a>';
-    }).join('') + '</nav><main>' + views[tab].render(t) + '</main></div></div>';
-  if (views[tab].mount) views[tab].mount(t, app);
+    }).join('') + '</nav><main>' + view.render(t) + '</main></div></div>';
+  if (view.mount) view.mount(t, app);
+  if (rights && rights.role !== 'owner') $('[data-action="delete-trip"]').hidden = true;
+  if (!Access.canEdit(t.id)) {
+    $$('[data-action], [data-change], [data-input], [draggable="true"]', app).forEach(function (el) {
+      if (['trip-activity', 'open-presence', 'share-checklist'].includes(el.dataset.action)) return;
+      if (el.matches('textarea, input[type="text"]')) el.readOnly = true;
+      else if (el.matches('input,select,button')) el.disabled = true;
+      if (el.draggable) el.draggable = false;
+      el.removeAttribute('data-action');
+    });
+    $$('form', app).forEach(function (form) { form.inert = true; });
+  }
 }
 
 function rerenderKeepScroll() {
@@ -262,7 +280,7 @@ const actions = {
   'conflict-mine': function (el) { Sync.resolveConflict(el.dataset.id, 'mine'); },
   'conflict-server': function (el) { Sync.resolveConflict(el.dataset.id, 'server'); }
 };
-for (const section of [Trips, Search, ...Object.values(views)]) {
+for (const section of [Trips, Search, Access, ...Object.values(views)]) {
   Object.assign(actions, section.actions);
 }
 const forms = {
@@ -321,6 +339,16 @@ $('#import-file').addEventListener('change', function (e) {
   reader.onload = function () {
     try {
       const data = normalize(JSON.parse(String(reader.result)));
+      if (Access.enabled()) {
+        data.trips.forEach(function (trip) {
+          trip.id = uid();
+          state.trips.push(trip);
+          Sync.recordOp({ kind: 'trip.create', tripId: trip.id, trip: trip, summary: 'импортирована поездка «' + trip.name + '»' });
+        });
+        scheduleSave(); go('/');
+        toast('Добавлено поездок: ' + data.trips.length);
+        return;
+      }
       const replace = function () {
         // Отменить импорт иначе нельзя: прежние поездки перед заменой уходят в файл резервной копии.
         let backup = false;
@@ -364,8 +392,9 @@ async function boot() {
     const data = await Store.load();
     if (!data || typeof data !== 'object') throw new Error('Некорректный ответ хранилища');
     meta = data.meta || {};
+    Access.update(data.workspace);
     if (data.error) throw new Error(data.error);
-    if (data.user && data.user.email) Sync.applyServerUser(data.user.email);
+    if (data.user && data.user.id) Sync.applyServerUser(data.user);
     if (data.access && data.access.role) Sync.setAccessRole(data.access.role);
     if (typeof data.rev === 'number') Sync.resetRev(data.rev);
     if (Array.isArray(data.ops)) {
@@ -376,7 +405,7 @@ async function boot() {
     const firstRun = data.state === null;
     if (firstRun) {
       const sample = sampleState();
-      startApp(sample, true, { kind: 'sample.seed', trip: sample.trips[0], summary: 'добавлен пример поездки' });
+      startApp(sample, true, { kind: 'sample.seed', tripId: sample.trips[0].id, trip: sample.trips[0], summary: 'добавлен пример поездки' });
       toast('Это пример поездки — удалите его и создайте свой');
     } else {
       startApp(data.state, false);

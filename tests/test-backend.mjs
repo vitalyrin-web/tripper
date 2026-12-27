@@ -1,10 +1,11 @@
-// Runs apps-script/Code.gs against mocks of the Apps Script services.
+// Runs src/Code.gs against mocks of the Apps Script services.
 // Usage: node tests/test-backend.mjs
 import fs from 'node:fs';
 import vm from 'node:vm';
 import { assembleIndex } from '../tools/build-local.mjs';
+import { googleIdentity } from './gas-identity.mjs';
 
-const src = fs.readFileSync(new URL('../apps-script/Code.gs', import.meta.url), 'utf8');
+const src = fs.readFileSync(new URL('../src/Code.gs', import.meta.url), 'utf8');
 const log = (...a) => console.log(...a);
 const check = (name, ok, extra = '') => { log(`${ok ? 'PASS' : 'FAIL'}  ${name}${extra ? '  — ' + extra : ''}`); if (!ok) process.exitCode = 1; };
 
@@ -60,8 +61,18 @@ function outputLike() {
   };
 }
 const cacheStore = new Map();
+let activeEmail = '';
+const identity = googleIdentity(() => activeEmail);
 const sandbox = {
-  PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => scriptProps[k] || null, setProperty: (k, v) => { scriptProps[k] = v; } }) },
+  Session: identity.Session,
+  Utilities: { ...identity.Utilities, getUuid: () => 'invite-' + spreadsheets.length },
+  PropertiesService: { getScriptProperties: () => ({
+    getProperty: (k) => scriptProps[k] || null,
+    setProperty: (k, v) => { scriptProps[k] = v; },
+    getProperties: () => ({ ...scriptProps }),
+    setProperties: values => Object.assign(scriptProps, values),
+    deleteProperty: key => delete scriptProps[key]
+  }) },
   LockService: { getScriptLock: () => ({ waitLock() { if (lock) throw new Error('already locked'); lock = this; }, releaseLock() { lock = null; } }) },
   CacheService: {
     getScriptCache: () => ({
@@ -78,7 +89,12 @@ const sandbox = {
     create(name) { const ss = { id: 'ss_' + spreadsheets.length, sheets: [makeSheet('Sheet1')], _name: name }; spreadsheets.push(ss); return ss; },
     openById(id) { return spreadsheets.find((s) => s.id === id) || null; }
   },
-  ScriptApp: { getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/MOCK/exec' }) },
+  ScriptApp: {
+    AuthMode: { FULL: 'FULL' },
+    requireAllScopes() {},
+    getIdentityToken: identity.getIdentityToken,
+    getService: () => ({ getUrl: () => 'https://script.google.com/macros/s/MOCK/exec' })
+  },
   HtmlService: {
     missing: false,
     XFrameOptionsMode: { ALLOWALL: 'ALLOWALL' },
@@ -94,7 +110,7 @@ const sandbox = {
     },
     createHtmlOutputFromFile(f) {
       if (this.missing === true || this.missing === f) throw new Error('The file ' + f + ' does not exist.');
-      const content = fs.readFileSync(new URL('../apps-script/' + f + '.html', import.meta.url), 'utf8');
+      const content = fs.readFileSync(new URL('../src/' + f + '.html', import.meta.url), 'utf8');
       return Object.assign({ file: f, getContent: () => content }, outputLike());
     },
     createHtmlOutput(content) { return Object.assign({ content }, outputLike()); }
@@ -103,6 +119,11 @@ const sandbox = {
   JSON, Date, String, Number, Error, Math
 };
 const ssProto = {
+  getOwner() { return { getEmail: () => this.owner }; },
+  addViewer(email) { this.members[email] = 'viewer'; },
+  addEditor(email) { this.members[email] = 'editor'; },
+  removeEditor(email) { delete this.members[email]; },
+  removeViewer(email) { delete this.members[email]; },
   getId() { return this.id; },
   getSheetByName(n) { return this.sheets.find((s) => s.name === n) || null; },
   insertSheet(n) { const sh = makeSheet(n); sh._parent = this; this.sheets.push(sh); return sh; },
@@ -111,11 +132,27 @@ const ssProto = {
   getUrl() { return 'https://docs.google.com/spreadsheets/d/' + this.id; }
 };
 const origCreate = sandbox.SpreadsheetApp.create;
-sandbox.SpreadsheetApp.create = (name) => { const ss = Object.assign(origCreate(name), ssProto); ss.sheets.forEach((sh) => { sh._parent = ss; }); return ss; };
+sandbox.SpreadsheetApp.create = (name) => { const ss = Object.assign(origCreate(name), ssProto, { owner: activeEmail, members: {} }); ss.sheets.forEach((sh) => { sh._parent = ss; }); return ss; };
 sandbox.SpreadsheetApp.openById = (id) => { const s = spreadsheets.find((x) => x.id === id); return s ? Object.assign(s, ssProto) : null; };
 
 vm.createContext(sandbox);
 vm.runInContext(src, sandbox, { filename: 'Code.gs' });
+vm.runInContext(fs.readFileSync(new URL('../src/Workspace.gs', import.meta.url), 'utf8'), sandbox, { filename: 'Workspace.gs' });
+
+for (const method of ['doGet', 'apiLoadState', 'apiPoll', 'apiSaveState', 'getSpreadsheetUrl']) {
+  let denied = false;
+  try { sandbox[method]('{"trips":[]}'); } catch (e) { denied = /аккаунт Google/.test(e.message); }
+  check('anonymous access denied: ' + method, denied);
+}
+activeEmail = 'anna@example.com';
+const token = sandbox.ScriptApp.getIdentityToken();
+sandbox.ScriptApp.getIdentityToken = () => null;
+check('signed-in user without a profile token', JSON.parse(sandbox.apiLoadState()).user.email === activeEmail);
+sandbox.ScriptApp.getIdentityToken = () => token;
+activeEmail = '';
+check('verified Google token without a session email', JSON.parse(sandbox.apiLoadState()).user.name === 'Анна');
+activeEmail = 'anna@example.com';
+sandbox.ScriptApp.getIdentityToken = identity.getIdentityToken;
 
 // 1. Nothing saved yet
 let r = JSON.parse(sandbox.apiLoadState());
@@ -325,14 +362,15 @@ const syncAnna = JSON.parse(sandbox.apiSaveState(JSON.stringify({
   _sync: {
     baseRev: 0,
     actor: anna,
-    presence: { id: anna.id, name: anna.name, color: anna.color, tripId: 't_collab', tab: 'itinerary' },
+    presence: { id: 'g_102', email: 'fake@example.com', name: 'Подмена', color: anna.color, tripId: 't_collab', tab: 'itinerary' },
     ops: [
       { opId: 'op_a1', kind: 'place.add', tripId: 't_collab', day: 0, actor: anna, summary: 'добавлено место «Асакуса»', place: { id: 'p2', name: 'Асакуса', address: '', category: 'sight', day: 0, time: '14:00', lat: 35.71, lng: 139.79, cost: null, currency: 'RUB', url: '', notes: '', order: 0 } }
     ]
   }
 })));
-check('collab: Anna place.add increments rev and records op', syncAnna.ok && syncAnna.rev === 1 && syncAnna.appliedIds.includes('op_a1') && syncAnna.presence.some((u) => u.id === 'u_anna'), JSON.stringify(syncAnna));
+check('collab: Anna place.add increments rev and records op', syncAnna.ok && syncAnna.rev === 1 && syncAnna.appliedIds.includes('op_a1') && syncAnna.presence.some((u) => u.id === 'g_101' && u.name === 'Анна' && u.email === activeEmail), JSON.stringify(syncAnna));
 
+activeEmail = 'boris@example.com';
 const syncBoris = JSON.parse(sandbox.apiSaveState(JSON.stringify({
   version: 1, trips: [seedTrip],
   _sync: {
@@ -439,5 +477,50 @@ const legacyAfter = JSON.parse(sandbox.apiSaveState(small));
 const pollAfterLegacy = JSON.parse(sandbox.apiPoll(JSON.stringify({ baseRev: noteForce.rev })));
 check('collab: legacy save bumps rev and triggers fullState resync on poll',
   legacyAfter.ok && legacyAfter.rev > noteForce.rev && pollAfterLegacy.changed === true && Array.isArray(pollAfterLegacy.fullState?.trips));
+
+// Сценарий обновления существующего приложения с двумя разными поездками.
+activeEmail = 'anna@example.com';
+const original = { version: 1, trips: [seedTrip, { id: 'secret', name: 'Личная', notes: [{ text: '🔐'.repeat(30000) }] }] };
+sandbox.apiSaveState(JSON.stringify(original));
+const oldSheet = sandbox.getStateSheet_();
+oldSheet.getParent().owner = activeEmail;
+const oldRows = JSON.stringify(oldSheet.rows);
+const load = () => JSON.parse(sandbox.apiLoadState(JSON.stringify({ workspace: true })));
+const access = body => JSON.parse(sandbox.apiAccess(JSON.stringify({ tripId: seedTrip.id, invite: copies[0].invite, ...body })));
+function denied(fn) {
+  try { fn(); return false; } catch { return true; }
+}
+failFlush = true;
+check('migration: failed write leaves the original intact', denied(load) && !sandbox.workspaceEnabled_() && JSON.stringify(oldSheet.rows) === oldRows);
+failFlush = false;
+const migrated = load();
+const copies = Object.values(migrated.workspace.access);
+check('migration: every trip is verified, original untouched', JSON.stringify(migrated.state) === JSON.stringify(original) &&
+  copies.length === 2 && copies[0].sheetUrl !== copies[1].sheetUrl && JSON.stringify(oldSheet.rows) === oldRows);
+const count = spreadsheets.length;
+check('migration: repeated load does not create duplicates', JSON.stringify(load().state) === JSON.stringify(original) && spreadsheets.length === count);
+activeEmail = 'boris@example.com';
+check('access: no trips before approval', load().state.trips.length === 0);
+check('access: a trip ID alone is not an invitation', denied(() => access({ kind: 'request', role: 'editor', invite: '' })));
+access({ kind: 'request', role: 'editor', email: 'fake@example.com' });
+access({ kind: 'request', role: 'editor' });
+check('access: guest cannot approve own request', denied(() => access({ kind: 'set', role: 'editor', email: activeEmail })));
+activeEmail = 'anna@example.com';
+check('access: owner receives one request from verified account', load().workspace.requests.length === 1 && load().workspace.requests[0].email === 'boris@example.com');
+access({ kind: 'set', email: 'boris@example.com', role: 'viewer' });
+activeEmail = 'boris@example.com';
+const guest = load();
+check('access: viewer sees only shared trip', guest.state.trips.length === 1 && guest.state.trips[0].id === seedTrip.id && !JSON.stringify(guest).includes('Личная'));
+const editTrip = tripId => sandbox.apiSaveState(JSON.stringify({ trips: [], _sync: { baseRev: guest.rev,
+  ops: [{ opId: 'edit_' + tripId, kind: 'trip.update', tripId, patch: { name: 'Изменено' } }] } }));
+check('access: viewer cannot edit or replace all trips', denied(() => editTrip(seedTrip.id)) && denied(() => sandbox.apiSaveState(small)));
+activeEmail = 'anna@example.com';
+access({ kind: 'set', email: 'boris@example.com', role: 'editor' });
+activeEmail = 'boris@example.com';
+check('access: editor cannot alter a private trip', denied(() => editTrip('secret')) && JSON.parse(editTrip(seedTrip.id)).ok);
+activeEmail = 'anna@example.com';
+access({ kind: 'set', email: 'boris@example.com', role: 'remove' });
+activeEmail = 'boris@example.com';
+check('access: revocation blocks reads and writes', load().state.trips.length === 0 && denied(() => editTrip(seedTrip.id)));
 
 cacheStore.clear();

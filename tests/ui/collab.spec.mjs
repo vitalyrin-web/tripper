@@ -1,15 +1,37 @@
 import { test, expect } from './fixtures.mjs';
 
-async function openGasUser(browser, gas, userEmail, hash = '') {
+async function openGasUser(browser, gas, userEmail, hash = '', invite = '') {
   const context = await browser.newContext({ locale: 'ru-RU', viewport: { width: 1380, height: 900 } });
   await context.route('https://**/*', route => route.fulfill({ status: 200, contentType: 'text/css', body: '' }));
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
-  await page.goto(gas.url + (userEmail ? '?user=' + encodeURIComponent(userEmail) : '') + hash, { waitUntil: 'domcontentloaded' });
+  await page.goto(gas.url + (userEmail ? '?user=' + encodeURIComponent(userEmail) : '') + (invite ? '&trip=' + encodeURIComponent(invite) : '') + hash, { waitUntil: 'domcontentloaded' });
   const app = page.frameLocator('iframe');
   await expect(app.locator('.loading')).toHaveCount(0);
   return { context, page, app, errors };
+}
+
+async function inviteBoris(browser, gas, anna) {
+  await expect(anna.app.locator('.trip-card')).toHaveCount(1);
+  await expect(anna.app.locator('#save-status')).toHaveText('Сохранено');
+  await anna.app.locator('.trip-card').first().click();
+  await anna.app.getByText('Доступы', { exact: true }).click();
+  const link = await anna.app.getByLabel('Ссылка на поездку').inputValue();
+  const id = new URL(link).searchParams.get('trip');
+  const boris = await openGasUser(browser, gas, 'boris@example.com', '', id);
+  await expect(boris.app.locator('.trip-card')).toHaveCount(0);
+  await boris.app.getByText('Запросить редактирование').click();
+  await expect(boris.app.locator('.invite-card')).toContainText('Запрос отправлен');
+  const alerts = anna.app.locator('[data-action=access-notifications]');
+  await expect(alerts).toBeVisible({ timeout: 10000 });
+  await alerts.click();
+  await anna.app.locator('.request-list [data-action=access-open]').click();
+  await anna.app.locator('[data-action=access-set][data-role=editor]').click();
+  await expect(anna.app.locator('.access-panel')).toContainText(['Ссылка на поездку', 'Борис']);
+  await expect(boris.app.locator('.trip-card')).toHaveCount(1, { timeout: 10000 });
+  await anna.app.getByRole('button', { name: 'Назад', exact: true }).click();
+  return boris;
 }
 
 async function setActorName(app, name) {
@@ -22,7 +44,7 @@ async function setActorName(app, name) {
 test('COL01 @P0 Двое одновременно редактируют поездку через GAS: слияние без перезатирания, онлайн и авторство', async ({ browser, gas, network }) => {
   await fetch(gas.appOrigin + '/_sim?reset=1&fail=0');
   const anna = await openGasUser(browser, gas, 'anna@example.com');
-  const boris = await openGasUser(browser, gas, 'boris@example.com');
+  const boris = await inviteBoris(browser, gas, anna);
 
   try {
     // Ждём, пока первый запуск создаст пример поездки и сохранит его на сервере.
@@ -42,11 +64,17 @@ test('COL01 @P0 Двое одновременно редактируют пое�
 
     // Оба видят друг друга в списке онлайн (дожидаемся, пока имя Анны дойдёт до Бориса).
     await expect(boris.app.locator('#presence-bar [title^="Анна"]')).toBeVisible({ timeout: 10000 });
-    const presenceTrigger = boris.app.locator('#presence-bar [data-action="open-presence"]').first();
+    await expect(boris.app.locator('.trip-guests')).toHaveText('Онлайн Анна', { timeout: 10000 });
+    const presenceTrigger = boris.app.locator('#presence-bar [title^="Анна"]');
     await expect(presenceTrigger).toBeVisible({ timeout: 10000 });
+    await expect(presenceTrigger).toHaveAttribute('title', 'Анна · anna@example.com · Маршрут', { timeout: 10000 });
     await presenceTrigger.click();
     await expect(boris.app.locator('.presence-list')).toContainText('Анна');
+    await expect(boris.app.locator('.presence-list')).toContainText('anna@example.com');
     await expect(boris.app.locator('.presence-list')).toContainText('Борис');
+    await boris.app.locator('[data-action="close-modal"]').first().click();
+    await boris.app.locator('.trip-guests').click();
+    await expect(boris.app.locator('.presence-list')).toContainText('Анна');
     await boris.app.locator('[data-action="close-modal"]').first().click();
 
     // Анна добавляет место на 1-й день, а Борис почти одновременно добавляет расход.
@@ -97,6 +125,8 @@ test('COL01 @P0 Двое одновременно редактируют пое�
     await expect(anna.app.locator('.activity-list')).toContainText('Анна');
     await expect(anna.app.locator('.activity-list')).toContainText('Борис');
     await anna.app.locator('[data-action="close-modal"]').first().click();
+    await boris.app.getByRole('button', { name: 'Назад', exact: true }).click();
+    await expect(anna.app.locator('.trip-guests')).toBeHidden({ timeout: 10000 });
 
     // Проверяем, что на сервере сохранились ВСЕ три правки (место, расход и список сборов).
     const sim = await (await fetch(gas.appOrigin + '/_sim')).json();
@@ -113,7 +143,7 @@ test('COL01 @P0 Двое одновременно редактируют пое�
 test('COL02 @P0 Одновременное редактирование одной заметки: баннер конфликта без тихой потери текста', async ({ browser, gas, network }) => {
   await fetch(gas.appOrigin + '/_sim?reset=1&fail=0');
   const anna = await openGasUser(browser, gas, 'anna@example.com');
-  const boris = await openGasUser(browser, gas, 'boris@example.com');
+  const boris = await inviteBoris(browser, gas, anna);
 
   try {
     await expect(anna.app.locator('.trip-card')).toHaveCount(1);
